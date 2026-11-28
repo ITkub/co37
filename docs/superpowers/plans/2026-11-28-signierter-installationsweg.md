@@ -73,11 +73,24 @@ geschrieben.
      `.erklaerung.sig`
    - auf dem Server unter `state/packages/` mit denselben Namen
 6. **Ablage auf dem Host:** `C:\Program Files\CO37\installation\`. Dort liegen
-   `co37-agent.msi` (fester Name, vorher `co37-agent.msi.tmp`), `auftrag.json`
-   (Markierung) und `msiexec.log`.
+   `co37-agent-<version>.msi` (vorher `.tmp`), `auftrag.json` (Markierung) und
+   `msiexec.log`. Der Name entsteht im Agenten aus der geprüften Version, nicht
+   aus Servertext. Ein fester Name geht nicht: Im Wartungsmodus sucht Windows
+   Installer die Quelle unter dem ursprünglichen Paketnamen (M3, Fehler 1316).
 7. **Einmalige Aufgabe:** Name `CO37Installation`, angelegt mit `schtasks`
    (`/SC ONCE /ST 00:00 /RU SYSTEM /RL HIGHEST /F`), gestartet mit
    `schtasks /Run`. Kein `/SD`, weil das Datumsformat von der Sprache abhängt.
+   **Befehle** (M3): Upgrade `/i "<msi>" /qn REBOOT=ReallySuppress /L*v "<log>"`,
+   Reparatur `/i "<msi>" REINSTALL=ALL REINSTALLMODE=a /qn REBOOT=ReallySuppress
+   /L*v "<log>"`. **Nie `/fa`:** Bei `/f` übernimmt msiexec keine
+   Eigenschaften, `REBOOT=ReallySuppress` wirkt nicht, und der Host startet neu
+   (gemessen). Der Agent beendet sich, bevor msiexec Dateien anfasst; der
+   Restart Manager kann ihn als SYSTEM nicht beenden (Fehler 351).
+   **Ergebnis** aus `LastTaskResult` der Aufgabe: 0 heißt Stand prüfen; 3010
+   heißt `done` mit „Neustart ausstehend“, `reboot_required` wird stark gesetzt
+   und der Stand nach dem Neustart über den normalen Heartbeat geprüft; jeder
+   andere Wert heißt `failed`. Grund: Dateien in Benutzung werden erst beim
+   Neustart ersetzt, eine sofortige Prüfung wäre falsch negativ.
 8. **Ab welcher Agent-Version `install` angenommen wird:**
    `INSTALL_MIN_AGENT = "0.52.0"`. Das ist das Release, das Teil C enthält.
    Ändert sich die Nummer beim Stempeln, wird die Konstante im selben Commit
@@ -458,16 +471,19 @@ Agenten nachgebaut, weil `agent.py` eigenständig ist.
 - `ZIEL_INSTALL = Path(r"C:\Program Files\CO37\installation")`
 - `ziel_sicher(pfad: Path) -> tuple[bool, str]` prüft Besitzer und
   Schreibrechte über `icacls` und lehnt Verknüpfungen ab.
-- `msiexec_befehl(art: str) -> str` liefert die feste `/TR`-Zeile.
+- `msiexec_befehl(art: str, version: str) -> str` liefert die feste `/TR`-Zeile.
 - `installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict) -> None`
 - `installation_abschliessen() -> Optional[dict]` steht in `main()` vor dem
   ersten Heartbeat und liefert den Bericht oder `None`.
 
 - [ ] Testfälle (Windows-Aufrufe über Ersatzfunktionen, Ausgabe nach M2 und
   M3):
-  - `msiexec_befehl("upgrade")` und `msiexec_befehl("reparatur")` sind exakt
-    die festen Zeilen: `/i` bzw. `/fa`, Pfad in Anführungszeichen, `/qn`,
-    `REBOOT=ReallySuppress`, `/L*v` auf `msiexec.log`, kein `CO37SERVER`.
+  - `msiexec_befehl("upgrade", version)` und `msiexec_befehl("reparatur",
+    version)` sind exakt die festen Zeilen aus Entscheidung 7 (Pfad
+    `co37-agent-<version>.msi` in Anführungszeichen, `/qn`,
+    `REBOOT=ReallySuppress`, `/L*v` auf `msiexec.log`, kein `CO37SERVER`); die
+    Reparaturzeile enthält `REINSTALL=ALL REINSTALLMODE=a` und **kein** `/f`.
+    Eine Version außerhalb `\d+\.\d+\.\d+` wird abgelehnt.
     Die Länge liegt unter 261 Zeichen. Keine Abhängigkeit von Server- oder
     Auftragsdaten: Ein Aufruf mit einer anderen `job_id` und einer anderen
     Erklärung ergibt dieselbe Zeile.
@@ -482,6 +498,10 @@ Agenten nachgebaut, weil `agent.py` eigenständig ist.
     - Stand passt: Bericht `done`; Aufgabe, MSI und Markierung sind entfernt,
       `msiexec.log` bleibt.
     - Stand passt nicht: Bericht `failed` mit dem Ende von `msiexec.log`.
+    - `LastTaskResult` 3010: Bericht `done` mit „Neustart ausstehend“ und
+      `reboot=True`, ohne Standvergleich.
+    - `LastTaskResult` weder 0 noch 3010: Bericht `failed` mit dem Wert und
+      dem Ende von `msiexec.log`.
     - `CO37Installation` läuft noch: kein Bericht, nichts entfernt
       (Prüffokus 1).
     - Keine Markierung: `None`.
@@ -558,4 +578,31 @@ eigenen Bereich:
 
 ## Messergebnisse
 
-(wird aus Teil 0 und C6 gefüllt)
+**M0** (2026-11-28): `PY_SHA256 = 90905e64…4159`, 12 619 664 Byte. Release-Seite
+von python.org und Cache auf dem Baurechner stimmen überein.
+
+**M1:** `msiexec /a` geht auf dem Signierrechner ohne Administratorrechte
+(Exit 0). Der Auszug liegt unter `TARGETDIR/CO37/…`, daneben eine Kopie der
+Admin-MSI. Die MSI 0.51.7 enthält `__pycache__` und `site-packages/bin/` mit
+drei Startskripten, deren erste Zeile `#!/opt/co37/venv/bin/python` lautet.
+Folgen:
+- `--no-compile` und das Entfernen von `bin/` sind in A2 umgesetzt.
+- `RECORD` ist die einzige Datei, die abweichen darf.
+- `laufzeit.json` wird gegen den Auszug geprüft.
+- Die Version steht im /a-Protokoll als `Property(S): ProductVersion = …`.
+
+**M2:** Ein von SYSTEM angelegter Ordner unter `Program Files\CO37` gehört den
+Administratoren. Schreiben dürfen nur TrustedInstaller, SYSTEM und
+Administratoren; ERSTELLER-BESITZER erbt nur (IO); Benutzer haben RX. Eine
+Probedatei übersteht die Reparatur. Das Upgrade mit höherer Version ist noch
+nicht gemessen (C6).
+
+**M3:** Vier Läufe auf dem Testhost.
+- `schtasks /Create` aus Python legt die Aufgabe sauber an (SYSTEM,
+  `Execute`/`Arguments` getrennt).
+- `/fa … REBOOT=ReallySuppress` endete mit 1641, und der Host startete neu.
+- `/i` mit festem Dateinamen endete mit 1603 (1316).
+- `/i co37-agent-0.51.2.msi REINSTALL=ALL REINSTALLMODE=a … REBOOT=ReallySuppress`
+  endete mit 3010, ohne Neustart. Der laufende Agent wurde nicht beendet
+  (Restart Manager 351). Die Reparatur setzt `agent.py` auf den Stand des
+  Pakets zurück.
