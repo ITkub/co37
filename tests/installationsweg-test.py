@@ -321,6 +321,188 @@ except (Exception, SystemExit):  # noqa: BLE001
 check("build() baut die Nutzlast ueber nutzlast_bauen()", getroffen)
 
 # ----------------------------------------------------------------------
+print("--- Teil 1: Inhalt der MSI (tools/msi-inhalt.py) ---")
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+
+# bm wurde oben fuer die Pruefung umgebogen - frisch laden.
+_spec2 = importlib.util.spec_from_file_location(
+    "co37_build_msi_iw2", WURZEL / "packaging" / "build_msi.py")
+bm2 = importlib.util.module_from_spec(_spec2)
+_spec2.loader.exec_module(bm2)
+_spec3 = importlib.util.spec_from_file_location(
+    "co37_msi_inhalt", WURZEL / "tools" / "msi-inhalt.py")
+mi = importlib.util.module_from_spec(_spec3)
+_spec3.loader.exec_module(mi)
+
+quelle = TMP / "quelle"
+quelle.mkdir()
+agent_py = quelle / "agent.py"
+agent_py.write_text('AGENT_VERSION = "0.52.0"\nprint("agent")\n', encoding="utf-8")
+key = quelle / "release_key.pub"
+key.write_text("abc\n", encoding="ascii")
+
+
+def baue_paar(name: str):
+    """Referenz (wie --nur-nutzlast) und passender Auszug (wie msiexec /a)."""
+    ref = TMP / f"{name}-ref"
+    aus = TMP / f"{name}-aus"
+    py = ref / "python"
+    (py / "Lib" / "site-packages" / "certifi").mkdir(parents=True)
+    (py / "Lib" / "site-packages" / "certifi-2026.10.23.dist-info").mkdir()
+    (py / "python.exe").write_bytes(b"MZ-python")
+    (py / "Lib" / "site-packages" / "certifi" / "cacert.pem").write_bytes(b"PEM")
+    (py / "Lib" / "site-packages" / "certifi-2026.10.23.dist-info" / "RECORD"
+     ).write_text("linux\n")
+    ziel = aus / "CO37"
+    shutil.copytree(py, ziel / "python")
+    shutil.copy(agent_py, ziel / "agent.py")
+    shutil.copy(key, ziel / "release_key.pub")
+    (ziel / "install_task.py").write_text(bm2.TASK_SCRIPT, encoding="utf-8")
+    (ziel / "uninstall_task.py").write_text(bm2.UNINSTALL_SCRIPT, encoding="utf-8")
+    (ziel / "laufzeit.json").write_text(json.dumps(
+        bm2.laufzeit_liste(ziel / "python", "0.52.0"), indent=1,
+        sort_keys=True), encoding="utf-8")
+    (aus / "co37-agent-0.52.0.msi").write_bytes(b"admin-abbild")
+    return aus, ref
+
+
+def laufzeit_neu(aus):
+    """Wie der echte Bau: laufzeit.json beschreibt, was im Paket liegt."""
+    ziel = aus / "CO37"
+    (ziel / "laufzeit.json").write_text(json.dumps(
+        bm2.laufzeit_liste(ziel / "python", "0.52.0"), indent=1,
+        sort_keys=True), encoding="utf-8")
+
+
+def vgl(aus, ref):
+    return mi.vergleiche(aus, ref, agent_py, key)
+
+
+aus, ref = baue_paar("gleich")
+check("gleiche Baeume ergeben []", vgl(aus, ref) == [], vgl(aus, ref))
+
+aus, ref = baue_paar("fremd")
+(aus / "CO37" / "python" / "Lib" / "evil.py").write_text("x")
+r = vgl(aus, ref)
+check("fremde Datei im Auszug wird gemeldet",
+      any(z.startswith("fremde Datei:") and "evil.py" in z for z in r), r)
+
+aus, ref = baue_paar("oben")
+(aus / "beilage.exe").write_bytes(b"x")
+r = vgl(aus, ref)
+check("fremde Datei neben CO37 wird gemeldet",
+      any(z.startswith("fremde Datei:") and "beilage.exe" in z for z in r), r)
+
+aus, ref = baue_paar("fehlt")
+(aus / "CO37" / "python" / "python.exe").unlink()
+r = vgl(aus, ref)
+check("fehlende Datei wird gemeldet",
+      any(z.startswith("fehlt:") and "python.exe" in z for z in r), r)
+
+aus, ref = baue_paar("byte")
+pem = aus / "CO37" / "python" / "Lib" / "site-packages" / "certifi" / "cacert.pem"
+pem.write_bytes(b"PEN")
+r = vgl(aus, ref)
+check("ein geaendertes Byte in cacert.pem wird gemeldet",
+      any(z.startswith("abweichend:") and "cacert.pem" in z for z in r), r)
+
+for name in ("agent.py", "release_key.pub", "install_task.py",
+             "uninstall_task.py"):
+    aus, ref = baue_paar("pkg-" + name)
+    d = aus / "CO37" / name
+    d.write_bytes(d.read_bytes() + b"#")
+    r = vgl(aus, ref)
+    check(f"abweichendes {name} wird gemeldet",
+          any(z.startswith("abweichend:") and name in z for z in r), r)
+
+aus, ref = baue_paar("lz")
+lz = aus / "CO37" / "laufzeit.json"
+daten = json.loads(lz.read_text())
+daten["dateien"].pop(next(iter(daten["dateien"])))
+lz.write_text(json.dumps(daten, indent=1, sort_keys=True))
+r = vgl(aus, ref)
+check("abweichendes laufzeit.json wird gemeldet",
+      any("laufzeit.json" in z for z in r), r)
+
+aus, ref = baue_paar("lzv")
+lz = aus / "CO37" / "laufzeit.json"
+lz.write_text(lz.read_text().replace('"0.52.0"', '"0.51.0"'))
+r = vgl(aus, ref)
+check("laufzeit.json mit falscher Version wird gemeldet",
+      any("laufzeit.json" in z for z in r), r)
+
+aus, ref = baue_paar("gross")
+(aus / "CO37" / "python" / "Lib").rename(aus / "CO37" / "python" / "lib")
+check("Gross- und Kleinschreibung der Pfade gilt gleich",
+      vgl(aus, ref) == [], vgl(aus, ref))
+
+aus, ref = baue_paar("record")
+(aus / "CO37" / "python" / "Lib" / "site-packages" /
+ "certifi-2026.10.23.dist-info" / "RECORD").write_text("windows\n")
+laufzeit_neu(aus)
+check("RECORD in dist-info darf abweichen", vgl(aus, ref) == [], vgl(aus, ref))
+
+aus, ref = baue_paar("record2")
+(aus / "CO37" / "python" / "Lib" / "site-packages" / "certifi" / "RECORD"
+ ).write_text("x")
+r = vgl(aus, ref)
+check("RECORD ausserhalb von dist-info ist eine fremde Datei",
+      any(z.startswith("fremde Datei:") and "certifi/record" in z for z in r), r)
+
+aus, ref = baue_paar("record3")
+(aus / "CO37" / "python" / "Lib" / "site-packages" /
+ "certifi-2026.10.23.dist-info" / "RECORD.py").write_text("x")
+laufzeit_neu(aus)
+r = vgl(aus, ref)
+check("RECORD.py in dist-info ist eine fremde Datei",
+      any(z.startswith("fremde Datei:") and z.endswith("record.py") for z in r), r)
+
+# Die Ausnahme gilt nur dem exakten Namen: eine Datei, die auf beiden Seiten
+# liegt und nur aehnlich heisst, wird verglichen.
+aus, ref = baue_paar("record5")
+for wurzel, inhalt in ((ref / "python", "a"), (aus / "CO37" / "python", "b")):
+    (wurzel / "Lib" / "site-packages" / "certifi-2026.10.23.dist-info" /
+     "RECORD.txt").write_text(inhalt)
+laufzeit_neu(aus)
+r = vgl(aus, ref)
+check("RECORD.txt in dist-info wird verglichen",
+      any(z.startswith("abweichend:") and z.endswith("record.txt") for z in r), r)
+
+aus, ref = baue_paar("record4")
+(aus / "CO37" / "python" / "Lib" / "site-packages" /
+ "certifi-2026.10.23.dist-info" / "RECORD").unlink()
+r = vgl(aus, ref)
+check("fehlendes RECORD wird gemeldet",
+      any(z.startswith("fehlt:") and z.endswith("/record") for z in r), r)
+
+aus, ref = baue_paar("keinco37")
+shutil.rmtree(aus / "CO37")
+check("Auszug ohne CO37 wird gemeldet", bool(vgl(aus, ref)))
+
+# Protokoll von msiexec /a: UTF-16, wie auf dem Signierrechner gemessen.
+log = TMP / "auszug.log"
+log.write_bytes(("=== Verbose logging started ===\r\n"
+                 "Property(S): ALLUSERS = 1\r\n"
+                 "Property(S): ProductVersion = 0.51.7\r\n").encode("utf-16"))
+check("msi_version liest ProductVersion aus dem Protokoll",
+      mi.msi_version(log) == "0.51.7", mi.msi_version(log))
+log2 = TMP / "auszug2.log"
+log2.write_bytes("Property(S): ProductVersion = 0.51.7; rm -rf\r\n".encode("utf-16"))
+check("msi_version lehnt eine Version ausserhalb x.y.z ab",
+      bool(abgelehnt(mi.msi_version, log2)))
+log3 = TMP / "auszug3.log"
+log3.write_bytes("nichts\r\n".encode("utf-16"))
+check("msi_version ohne ProductVersion lehnt ab",
+      bool(abgelehnt(mi.msi_version, log3)))
+
+befehl = mi.auszug_befehl(Path("p.msi"), Path("aus"), Path("a.log"))
+check("Auszug ueber msiexec /a als Argumentliste",
+      befehl == [mi.MSIEXEC, "/a", "p.msi", "/qn", "TARGETDIR=aus",
+                 "/L*v", "a.log"], befehl)
+
+# ----------------------------------------------------------------------
 print()
 print("Alle Pruefungen bestanden." if not fails
       else f"{fails} Pruefung(en) fehlgeschlagen.")
