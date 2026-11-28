@@ -198,6 +198,129 @@ check("ungueltige Erklaerung wird nicht signiert",
       r.returncode)
 
 # ----------------------------------------------------------------------
+print("--- Teil 1: MSI-Nutzlast (build_msi.py) ---")
+
+import importlib.util  # noqa: E402
+import re  # noqa: E402
+import zipfile  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "co37_build_msi_iw", WURZEL / "packaging" / "build_msi.py")
+bm = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(bm)
+
+check("PY_SHA256 ist ein SHA-256 in Kleinschrift",
+      bool(re.fullmatch(r"[0-9a-f]{64}", getattr(bm, "PY_SHA256", ""))))
+check("PY_SHA256 ist der gemessene Wert fuer 3.14.10",
+      bm.PY_VERSION != "3.14.10" or getattr(bm, "PY_SHA256", "") ==
+      "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159")
+
+
+def falsches_python(ziel: Path) -> bytes:
+    """Ein Embeddable-Ersatz: zip mit ._pth, aber nicht die echte Datei."""
+    puffer = TMP / "ersatz.zip"
+    with zipfile.ZipFile(puffer, "w") as zf:
+        zf.writestr("python314._pth", "python314.zip\n.\n\n#import site\n")
+        zf.writestr("python.exe", b"MZ-ersatz")
+    roh = puffer.read_bytes()
+    ziel.write_bytes(roh)
+    return roh
+
+
+cache = TMP / "cache"
+cache.mkdir()
+bm.CACHE = cache
+falsch = cache / bm.PY_ZIP
+falsches_python(falsch)
+grund = ""
+try:
+    bm.fetch_python()
+except SystemExit as exc:
+    grund = str(exc)
+check("Datei im Cache mit falschem Hash bricht ab", "SHA-256" in grund, grund[:80])
+check("... und wird geloescht", not falsch.exists())
+
+_url_alt = bm.urllib.request.urlretrieve
+bm.urllib.request.urlretrieve = lambda url, ziel: falsches_python(Path(ziel))
+grund = ""
+try:
+    bm.fetch_python()
+except SystemExit as exc:
+    grund = str(exc)
+bm.urllib.request.urlretrieve = _url_alt
+check("geladene Datei mit falschem Hash bricht ab", "SHA-256" in grund, grund[:80])
+check("... und wird geloescht", not falsch.exists())
+
+# nutzlast_bauen mit Ersatz fuer pip: die Argumente werden gemessen,
+# und pip legt aus Sicht des Baus genau das an, was es wirklich tut -
+# dist-info je Pin und Startskripte unter bin/.
+ersatz_zip = TMP / "ersatz-ok.zip"
+ersatz_roh = falsches_python(ersatz_zip)
+bm.fetch_python = lambda: ersatz_zip
+pins = bm.lies_pins((WURZEL / "agent" / "requirements.txt").read_text(encoding="utf-8"))
+aufrufe = []
+_run_alt = bm.subprocess.run
+
+
+class _Ergebnis:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def ersatz_run(argv, **kw):
+    aufrufe.append(list(argv))
+    ziel = Path(argv[argv.index("--target") + 1])
+    for name, fassung in pins.items():
+        (ziel / f"{name}-{fassung}.dist-info").mkdir(parents=True, exist_ok=True)
+    (ziel / "bin").mkdir(exist_ok=True)
+    (ziel / "bin" / "idna").write_text("#!/opt/co37/venv/bin/python\n")
+    return _Ergebnis()
+
+
+bm.subprocess.run = ersatz_run
+nutzlast = TMP / "nutzlast"
+installiert = {}
+fehler_text = ""
+try:
+    installiert = bm.nutzlast_bauen(nutzlast)
+except (Exception, SystemExit) as exc:  # noqa: BLE001
+    fehler_text = f"{type(exc).__name__}: {exc}"
+bm.subprocess.run = _run_alt
+check("nutzlast_bauen laeuft mit Ersatz-pip durch", not fehler_text, fehler_text[:120])
+pip = next((a for a in aufrufe if "pip" in a), [])
+check("pip mit --no-compile", "--no-compile" in pip, pip)
+check("pip mit --require-hashes", "--require-hashes" in pip)
+check("pip fuer win_amd64", "win_amd64" in pip)
+check("Rueckgabe sind die installierten Fassungen",
+      installiert == {bm.normname(n): v for n, v in pins.items()}, installiert)
+check("site-packages/bin ist entfernt",
+      not (nutzlast / "python" / "Lib" / "site-packages" / "bin").exists())
+pth = nutzlast / "python" / "python314._pth"
+check("._pth schaltet site-packages frei",
+      pth.is_file() and "import site" in pth.read_text().splitlines())
+
+
+class _Marke(Exception):
+    pass
+
+
+def marke(work):
+    raise _Marke(str(work))
+
+
+bm.nutzlast_bauen = marke
+bm.shutil.which = lambda name: "/usr/bin/" + name
+getroffen = False
+try:
+    bm.build("0.0.0", TMP / "aus")
+except _Marke:
+    getroffen = True
+except (Exception, SystemExit):  # noqa: BLE001
+    pass
+check("build() baut die Nutzlast ueber nutzlast_bauen()", getroffen)
+
+# ----------------------------------------------------------------------
 print()
 print("Alle Pruefungen bestanden." if not fails
       else f"{fails} Pruefung(en) fehlgeschlagen.")

@@ -79,6 +79,13 @@ RELEASE_KEY = HERE.parent / "backend" / "release_key.pub"
 # mit echten cp314-Raedern, cryptography ueber abi3. requirements.txt
 # musste dafuer nicht angefasst werden.
 PY_VERSION = "3.14.10"
+# SHA-256 der Embeddable-Datei, fest. Am 2026-11-28 aus zwei Quellen
+# bestaetigt: Release-Seite von python.org und der Cache auf dem
+# Baurechner (seit 2026-11-19 unveraendert). Bis dahin wurde die Datei
+# ohne Pruefung geladen - eine untergeschobene Laufzeit waere als SYSTEM
+# auf jedem Windows-Host gelandet. Wer PY_VERSION anhebt, hebt diesen
+# Wert mit an; die Pruefreihe installationsweg verlangt die Form.
+PY_SHA256 = "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 PY_ZIP = f"python-{PY_VERSION}-embed-amd64.zip"
 PY_URL = f"https://www.python.org/ftp/python/{PY_VERSION}/{PY_ZIP}"
 
@@ -417,19 +424,40 @@ subprocess.run([SCHTASKS, "/Delete", "/TN", "CO37Agent", "/F"],
 '''
 
 
+def _sha256_datei(pfad: Path) -> str:
+    summe = hashlib.sha256()
+    with pfad.open("rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            summe.update(block)
+    return summe.hexdigest()
+
+
 def fetch_python() -> Path:
+    """
+    Liefert die Embeddable-Datei, geprueft gegen PY_SHA256.
+
+    Auch eine Datei aus dem Cache wird geprueft: der Cache liegt auf dem
+    Baurechner, und wer ihn beschreiben kann, bestimmt sonst die Laufzeit
+    jedes Windows-Hosts. Eine falsche Datei wird geloescht, damit der
+    naechste Lauf nicht wieder an ihr scheitert.
+    """
     CACHE.mkdir(parents=True, exist_ok=True)
     target = CACHE / PY_ZIP
-    if target.is_file():
-        return target
-    print(f"Lade {PY_URL}")
-    try:
-        urllib.request.urlretrieve(PY_URL, target)
-    except Exception as exc:
+    if not target.is_file():
+        print(f"Lade {PY_URL}")
+        try:
+            urllib.request.urlretrieve(PY_URL, target)
+        except Exception as exc:
+            raise SystemExit(
+                f"Python-Embeddable konnte nicht geladen werden: {exc}\n"
+                f"Datei von Hand herunterladen und ablegen unter:\n  {target}"
+            )
+    ist = _sha256_datei(target)
+    if ist != PY_SHA256:
+        target.unlink(missing_ok=True)
         raise SystemExit(
-            f"Python-Embeddable konnte nicht geladen werden: {exc}\n"
-            f"Datei von Hand herunterladen und ablegen unter:\n  {target}"
-        )
+            f"{PY_ZIP} hat den falschen SHA-256 und wurde verworfen:\n"
+            f"  erwartet {PY_SHA256}\n  gefunden {ist}")
     return target
 
 
@@ -686,17 +714,18 @@ VERSIONIERT = (".exe", ".dll", ".pyd")
 DATEI_VERSION = "65535.0.0.0"
 
 
-def build(version: str, out_dir: Path) -> Path:
-    if not shutil.which("wixl"):
-        raise SystemExit(
-            "wixl fehlt. Installieren mit:  apt install wixl msitools\n"
-            "Hinweis: wixl ist ein eigenes Paket, nicht Teil von msitools -\n"
-            "msitools wird zusaetzlich fuer die Gegenprobe gebraucht."
-        )
-    if not AGENT_PY.is_file():
-        raise SystemExit(f"agent.py nicht gefunden unter {AGENT_PY}")
+def nutzlast_bauen(work: Path) -> dict[str, str]:
+    """
+    Legt unter work/python die Laufzeit an, die das MSI mitliefert:
+    gepruefte Embeddable-Datei, freigeschaltetes site-packages, die
+    gepinnten Bibliotheken. Rueckgabe: installierte Fassungen.
 
-    work = HERE / "_msi_build"
+    Herausgeloest aus build(), damit der Signierrechner dieselbe Nutzlast
+    ohne wixl nachbauen und mit dem Inhalt des fertigen MSI vergleichen
+    kann (--nur-nutzlast, tools/msi-inhalt.py). Es gibt genau diesen
+    einen Weg, die Nutzlast zu bauen - eine zweite Fassung fuer den
+    Vergleich waere dieselbe Fehlerart wie F-12/F-14.
+    """
     shutil.rmtree(work, ignore_errors=True)
     (work / "python").mkdir(parents=True)
 
@@ -769,6 +798,11 @@ def build(version: str, out_dir: Path) -> Path:
          "--python-version", ".".join(PY_VERSION.split(".")[:2]),
          "--only-binary=:all:",
          "--require-hashes",
+         # Keine .pyc ins Paket: sie tragen Zeitstempel und Pfade des
+         # Bauplatzes, und das Paket waere auf dem Signierrechner nicht
+         # byte-gleich nachzubauen (tools/msi-inhalt.py). Python legt sie
+         # zur Laufzeit selbst an; laufzeit.json laesst __pycache__ aus.
+         "--no-compile",
          "-r", str(AGENT_REQ)],
         capture_output=True, text=True,
     )
@@ -799,6 +833,28 @@ def build(version: str, out_dir: Path) -> Path:
     # Kunden" keine Antwort ausser: auf dem Zielsystem nachsehen.
     print("    Mitgelieferte Bibliotheken: "
           + ", ".join(f"{n}=={v}" for n, v in sorted(installiert.items())))
+
+    # Startskripte, die pip aus den entry_points anlegt (idna, normalizer,
+    # cffi-gen-src). Ihre erste Zeile nennt den Interpreter des
+    # Bauplatzes - am 2026-11-28 im Paket 0.51.7 gefunden:
+    # "#!/opt/co37/venv/bin/python". Unter Windows sind sie nutzlos, der
+    # Agent ruft sie nie auf, und nachbauen laesst sich der Pfad nicht.
+    shutil.rmtree(site_dir / "bin", ignore_errors=True)
+    return installiert
+
+
+def build(version: str, out_dir: Path) -> Path:
+    if not shutil.which("wixl"):
+        raise SystemExit(
+            "wixl fehlt. Installieren mit:  apt install wixl msitools\n"
+            "Hinweis: wixl ist ein eigenes Paket, nicht Teil von msitools -\n"
+            "msitools wird zusaetzlich fuer die Gegenprobe gebraucht."
+        )
+    if not AGENT_PY.is_file():
+        raise SystemExit(f"agent.py nicht gefunden unter {AGENT_PY}")
+
+    work = HERE / "_msi_build"
+    nutzlast_bauen(work)
 
     shutil.copy(AGENT_PY, work / "agent.py")
     # Muss neben agent.py liegen - der Agent sucht ihn dort.
@@ -1205,7 +1261,16 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--version", default=agent_version())
     ap.add_argument("--out", default=str(HERE.parent / "state" / "packages"))
+    ap.add_argument("--nur-nutzlast", metavar="VERZ",
+                    help="nur die Laufzeit nach VERZ/python bauen, ohne wixl "
+                         "(fuer den Inhaltsabgleich auf dem Signierrechner)")
     args = ap.parse_args()
+
+    if args.nur_nutzlast:
+        fassungen = nutzlast_bauen(Path(args.nur_nutzlast))
+        print(f"Nutzlast unter {args.nur_nutzlast}: Python {PY_VERSION}, "
+              f"{len(fassungen)} Bibliotheken")
+        sys.exit(0)
 
     path = build(args.version, Path(args.out))
     print(f"{path}  ({path.stat().st_size / 1024 / 1024:.1f} MB)")
