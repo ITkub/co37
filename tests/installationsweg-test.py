@@ -643,6 +643,205 @@ if zips:
               not any(n.startswith("agent-pakete") for n in zf.namelist()))
 
 # ----------------------------------------------------------------------
+print("--- Teil 1: Watcher uebernimmt die signierte MSI ---")
+
+_wspec = importlib.util.spec_from_file_location(
+    "co37_watcher_iw", WURZEL / "update_watcher.py")
+watcher = importlib.util.module_from_spec(_wspec)
+_wspec.loader.exec_module(watcher)
+watcher.log = lambda *a, **k: None
+
+oeffentlich_b64 = b64(pub.public_bytes(
+    __import__("cryptography.hazmat.primitives.serialization",
+               fromlist=["Encoding"]).Encoding.Raw,
+    __import__("cryptography.hazmat.primitives.serialization",
+               fromlist=["PublicFormat"]).PublicFormat.Raw))
+
+
+def watcher_umgebung(name: str, version="9.9.9", msi=b"MSI-Inhalt",
+                     erk_sha=None, signieren=True, ohne_pakete=False):
+    """BASE (installiert), root (ausgepacktes Update), pkg_dir (state)."""
+    basis = TMP / f"w-{name}"
+    base = basis / "base"
+    (base / "backend").mkdir(parents=True)
+    (base / "backend" / "release_key.pub").write_text(oeffentlich_b64 + "\n")
+    shutil.copy(WURZEL / "backend" / "installpaket.py", base / "backend")
+    (base / "agent").mkdir()
+    (base / "agent" / "agent.py").write_text(f'AGENT_VERSION = "{version}"\n')
+    (base / "build_packages.sh").write_text("#!/bin/bash\n")
+    root = basis / "root"
+    shutil.copytree(base, root)
+    if not ohne_pakete:
+        ap = root / "agent-pakete"
+        ap.mkdir()
+        name_msi = f"co37-agent-{version}.msi"
+        (ap / name_msi).write_bytes(msi)
+        erk = installpaket.schreibe_erklaerung(
+            name_msi, version, erk_sha or hashlib.sha256(msi).hexdigest(),
+            "3.14.10", {"certifi": "2026.10.23"})
+        (ap / (name_msi + ".erklaerung")).write_bytes(erk)
+        sig = f"v1 ed25519 {b64(privat.sign(erk) if signieren else fremd.sign(erk))}\n"
+        (ap / (name_msi + ".erklaerung.sig")).write_text(sig)
+    pkg = basis / "state" / "packages"
+    pkg.mkdir(parents=True)
+    watcher.BASE = base
+    watcher.STATE_DIR = basis / "state"
+    return root, pkg
+
+
+def befehle_merken():
+    gemerkt = []
+
+    class _R:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    watcher.run = lambda cmd, **k: (gemerkt.append(list(cmd)), _R())[1]
+    return gemerkt
+
+
+root, pkg = watcher_umgebung("gut")
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("signierte MSI wird uebernommen", ok, zeilen)
+check("... alle drei Dateien liegen im Paketordner",
+      sorted(p.name for p in pkg.iterdir()) == [
+          "co37-agent-9.9.9.msi", "co37-agent-9.9.9.msi.erklaerung",
+          "co37-agent-9.9.9.msi.erklaerung.sig"],
+      sorted(p.name for p in pkg.iterdir()))
+gemerkt = befehle_merken()
+ok, zeilen = watcher.build_packages()
+check("build_packages baut dann nur Linux (--deb-only)",
+      gemerkt and gemerkt[0][-1] == "--deb-only", gemerkt)
+check("... und meldet kein fehlendes MSI",
+      not any(str(e.get("k", "")).startswith("pkg.log.no_msi")
+              for e in zeilen), zeilen)
+
+root, pkg = watcher_umgebung("sha", erk_sha="cd" * 32)
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("MSI mit falschem SHA-256 wird nicht uebernommen",
+      not ok and not any(pkg.iterdir()), zeilen)
+check("... und das wird gemeldet",
+      any(e.get("k") == "pkg.log.signed_msi_rejected" for e in zeilen), zeilen)
+gemerkt = befehle_merken()
+watcher.build_packages()
+check("... dann baut der Watcher wie bisher selbst (ohne --deb-only)",
+      gemerkt and "--deb-only" not in gemerkt[0], gemerkt)
+
+root, pkg = watcher_umgebung("sig", signieren=False)
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("Erklaerung mit fremder Signatur wird nicht uebernommen",
+      not ok and not any(pkg.iterdir()), zeilen)
+
+root, pkg = watcher_umgebung("ohne", ohne_pakete=True)
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("ZIP ohne agent-pakete: nichts uebernommen, nichts gemeldet",
+      not ok and zeilen == [] and not any(pkg.iterdir()), zeilen)
+gemerkt = befehle_merken()
+watcher.build_packages()
+check("... und der Bau laeuft wie heute", gemerkt and "--deb-only" not in gemerkt[0])
+
+root, pkg = watcher_umgebung("version")
+(root / "agent" / "agent.py").write_text('AGENT_VERSION = "9.9.8"\n')
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("MSI fuer eine andere Agent-Version wird nicht uebernommen",
+      not ok and not any(pkg.iterdir()), zeilen)
+
+root, pkg = watcher_umgebung("extra")
+(root / "agent-pakete" / "beilage.exe").write_bytes(b"x")
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("agent-pakete mit fremder Datei wird nicht uebernommen",
+      not ok and not any(pkg.iterdir()), zeilen)
+
+root, pkg = watcher_umgebung("link")
+umgelenkt = TMP / "w-link" / "opfer"
+umgelenkt.write_bytes(b"unberuehrt")
+(pkg / "co37-agent-9.9.9.msi").symlink_to(umgelenkt)
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("eine Verknuepfung im Paketordner wird nicht verfolgt",
+      umgelenkt.read_bytes() == b"unberuehrt", zeilen)
+check("... die Datei liegt danach selbst dort",
+      not (pkg / "co37-agent-9.9.9.msi").is_symlink()
+      and (pkg / "co37-agent-9.9.9.msi").read_bytes() == b"MSI-Inhalt")
+
+root, pkg = watcher_umgebung("pkglink")
+shutil.rmtree(pkg)
+(TMP / "w-pkglink" / "woanders").mkdir()
+pkg.symlink_to(TMP / "w-pkglink" / "woanders")
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("ein Paketordner, der eine Verknuepfung ist, wird abgelehnt",
+      not ok and not any((TMP / "w-pkglink" / "woanders").iterdir()), zeilen)
+
+quelle_w = (WURZEL / "update_watcher.py").read_text(encoding="utf-8")
+check("do_update ruft signiertes_paket_uebernehmen() vor build_packages() auf",
+      0 < quelle_w.find("signiertes_paket_uebernehmen(root")
+      < quelle_w.find("ok, lines = build_packages()", quelle_w.find("def do_update")))
+
+for sprache_schluessel in ("pkg.log.signed_msi", "pkg.log.signed_msi_rejected"):
+    check(f"Meldung {sprache_schluessel} steht in i18n.js (de und en)",
+          (WURZEL / "frontend" / "i18n.js").read_text(encoding="utf-8")
+          .count(f'"{sprache_schluessel}"') == 2)
+
+# ======================================================================
+print("--- Teil 2: Backend ---")
+
+os.environ["CO37_DB"] = f"sqlite:///{TMP / 'backend.db'}"
+os.environ["CO37_DATA"] = str(TMP / "daten")
+os.environ["CO37_SECRET_KEY"] = "test"
+(TMP / "daten").mkdir(exist_ok=True)
+import main  # noqa: E402
+import release_sig  # noqa: E402
+
+pkg_b = TMP / "pkg-backend"
+pkg_b.mkdir()
+ver_b = main.agent_source_version()
+name_b = f"co37-agent-{ver_b}.msi"
+(pkg_b / name_b).write_bytes(b"MSI")
+erk_b = installpaket.schreibe_erklaerung(
+    name_b, ver_b, hashlib.sha256(b"MSI").hexdigest(), "3.99.1",
+    {"certifi": "2099.1.1", "idna": "9.9"})
+(pkg_b / (name_b + ".erklaerung")).write_bytes(erk_b)
+(pkg_b / (name_b + ".erklaerung.sig")).write_text(
+    f"v1 ed25519 {b64(privat.sign(erk_b))}\n")
+release_sig._oeffentlich = lambda: pub
+release_sig.zwang = lambda: True
+
+check("signiertes_paket() liest die Erklaerung",
+      (main.signiertes_paket(pkg_b) or {}).get("python") == "3.99.1",
+      main.signiertes_paket(pkg_b))
+soll = main.paket_soll(pkg_dir=pkg_b)
+check("paket_soll() nimmt den Stand aus der Erklaerung",
+      soll == {"python": "3.99.1",
+               "packages": {"certifi": "2099.1.1", "idna": "9.9"}}, soll)
+leer = TMP / "pkg-leer"
+leer.mkdir()
+soll_alt = main.paket_soll(WURZEL)
+check("ohne Erklaerung wie bisher aus build_msi.py",
+      main.paket_soll(pkg_dir=leer) == soll_alt and soll_alt
+      and soll_alt.get("python") == bm2.PY_VERSION, main.paket_soll(pkg_dir=leer))
+
+(pkg_b / (name_b + ".erklaerung.sig")).write_text(
+    f"v1 ed25519 {b64(fremd.sign(erk_b))}\n")
+check("Erklaerung mit fremder Signatur zaehlt nicht",
+      main.signiertes_paket(pkg_b) is None
+      and main.paket_soll(pkg_dir=pkg_b) == soll_alt)
+(pkg_b / (name_b + ".erklaerung.sig")).write_text(
+    f"v1 ed25519 {b64(privat.sign(erk_b))}\n")
+
+(pkg_b / (name_b + ".erklaerung")).write_bytes(erk_b + b"extra=1\n")
+check("ungueltige Erklaerung zaehlt nicht", main.signiertes_paket(pkg_b) is None)
+(pkg_b / (name_b + ".erklaerung")).write_bytes(erk_b)
+
+alt_name = "co37-agent-0.0.1.msi"
+check("Erklaerung zu einer anderen Version zaehlt nicht",
+      main.signiertes_paket(pkg_b, "0.0.1") is None)
+
+(pkg_b / "co37-agent-9.msi.erklaerung").unlink(missing_ok=True)
+treffer = [f.name for f in pkg_b.glob("co37-agent*.msi") if f.is_file()]
+check("Erklaerung und Signatur werden nicht als MSI gezaehlt",
+      treffer == [name_b], treffer)
+
+# ----------------------------------------------------------------------
 print()
 print("Alle Pruefungen bestanden." if not fails
       else f"{fails} Pruefung(en) fehlgeschlagen.")

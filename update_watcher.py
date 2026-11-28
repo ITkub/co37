@@ -21,12 +21,14 @@ Installation:
     cp co37-watcher.service /etc/systemd/system/
     systemctl enable --now co37-watcher
 """
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -694,6 +696,113 @@ def pip_vorschau() -> list[dict]:
     return pip_zeile_auswerten(res.stdout or "")
 
 
+def _agent_version(wurzel: Path) -> str:
+    try:
+        text = (wurzel / "agent" / "agent.py").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(r'^AGENT_VERSION = "(\d+\.\d+\.\d+)"', text, re.M)
+    return m.group(1) if m else ""
+
+
+def _installpaket(wurzel: Path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "co37_installpaket_watcher", wurzel / "backend" / "installpaket.py")
+    modul = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modul)
+    return modul
+
+
+def signiertes_paket_uebernehmen(root: Path,
+                                 pkg_dir: Path) -> tuple[bool, list[dict]]:
+    """
+    Uebernimmt das vom Herausgeber signierte Windows-Agentenpaket aus dem
+    Update (agent-pakete/) in den Paketordner (Installationsweg,
+    B-2026-11-17-01). Rueckgabe: (uebernommen, Protokollzeilen).
+
+    Je Version gibt es genau EIN MSI, und zwar das signierte. Liegt es
+    hier, baut build_packages() kein eigenes mehr - ein zweites MSI mit
+    derselben Nummer und anderem Inhalt waere genau das, was der
+    Installationsweg ausschliessen soll.
+
+    Das ZIP ist zu diesem Zeitpunkt schon gegen seine Signatur geprueft.
+    Geprueft wird hier trotzdem, was spaeter ein Agent prueft: Format der
+    Erklaerung, Signatur gegen release_key.pub, SHA-256 des MSI. Faellt
+    etwas durch, wird NICHTS uebernommen und der Bau laeuft wie bisher.
+
+    Geschrieben wird ueber eine Temp-Datei im Zielordner und os.replace -
+    das ersetzt eine dort liegende Verknuepfung, statt ihr zu folgen
+    (Muster F-29).
+    """
+    quelle = root / "agent-pakete"
+    if not quelle.is_dir():
+        return False, []
+    zeilen = []
+
+    def ablehnen(grund: str):
+        zeilen.append(eintrag("pkg.log.signed_msi_rejected", grund=grund))
+        return False, zeilen
+
+    version = _agent_version(root)
+    if not version:
+        return ablehnen("AGENT_VERSION nicht lesbar")
+    name = f"co37-agent-{version}.msi"
+    erwartet = {name, name + ".erklaerung", name + ".erklaerung.sig"}
+    vorhanden = {p.name for p in quelle.iterdir()}
+    if vorhanden != erwartet:
+        return ablehnen("unerwarteter Inhalt: " + ", ".join(sorted(vorhanden ^ erwartet)))
+    if any((quelle / n).is_symlink() or not (quelle / n).is_file() for n in erwartet):
+        return ablehnen("keine regulaere Datei")
+    if pkg_dir.is_symlink():
+        return ablehnen("Paketordner ist eine Verknuepfung")
+
+    ip = _installpaket(root)
+    roh = (quelle / (name + ".erklaerung")).read_bytes()
+    try:
+        daten = ip.lies_erklaerung(roh)
+        if daten["datei"] != name or daten["version"] != version:
+            raise ValueError("Erklaerung nennt eine andere Fassung")
+        schluessel = BASE / "backend" / "release_key.pub"
+        if schluessel.is_file():
+            import base64
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PublicKey)
+            text = schluessel.read_text(encoding="ascii").strip()
+            pub = Ed25519PublicKey.from_public_bytes(
+                base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+            ip.pruefe_signatur(roh, (quelle / (name + ".erklaerung.sig"))
+                               .read_text(encoding="ascii"), pub)
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return ablehnen(str(exc)[:160])
+
+    summe = _sha256_datei(quelle / name)
+    if summe != daten["sha256"]:
+        return ablehnen("SHA-256 des MSI passt nicht zur Erklaerung")
+
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    for n in sorted(erwartet):
+        fd, tmp = tempfile.mkstemp(dir=pkg_dir, prefix=".uebernahme-")
+        try:
+            with os.fdopen(fd, "wb") as fh, (quelle / n).open("rb") as src:
+                shutil.copyfileobj(src, fh)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, pkg_dir / n)
+        except OSError as exc:
+            Path(tmp).unlink(missing_ok=True)
+            return ablehnen(f"Kopieren fehlgeschlagen: {exc}")
+    zeilen.append(eintrag("pkg.log.signed_msi", datei=name))
+    return True, zeilen
+
+
+def _sha256_datei(pfad: Path) -> str:
+    h = hashlib.sha256()
+    with pfad.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def build_packages(log_lines: list[dict] = None) -> tuple[bool, list[dict]]:
     """
     Baut die Agent-Pakete. Wird nach jedem Update aufgerufen und kann
@@ -713,8 +822,15 @@ def build_packages(log_lines: list[dict] = None) -> tuple[bool, list[dict]]:
         lines.append(eintrag("pkg.log.script_missing"))
         return False, lines
 
+    # Liegt das signierte MSI dieser Agent-Version schon da (aus dem
+    # Update uebernommen), wird kein eigenes gebaut.
+    version = _agent_version(BASE)
+    signiert = bool(version) and (
+        pkg_dir / f"co37-agent-{version}.msi.erklaerung").is_file()
+
     lines.append(eintrag("pkg.log.building"))
-    res = run(["bash", str(builder)], timeout=1800)
+    befehl = ["bash", str(builder)] + (["--deb-only"] if signiert else [])
+    res = run(befehl, timeout=1800)
     out = ((res.stdout or "") + (res.stderr or "")).strip()
 
     for line in out.splitlines():
@@ -731,7 +847,7 @@ def build_packages(log_lines: list[dict] = None) -> tuple[bool, list[dict]]:
     lines.append(eintrag("pkg.log.done", pakete=", ".join(names))
                  if names else eintrag("pkg.log.done_none"))
 
-    if not any(n.endswith(".msi") for n in names):
+    if not signiert and not any(n.endswith(".msi") for n in names):
         # Ursache unterscheiden, sonst schickt die Meldung auf die falsche
         # Faehrte, wenn wixl laengst installiert ist.
         if not shutil.which("wixl"):
@@ -966,6 +1082,11 @@ def do_update():
 
         append_log(status, "upd.log.swap")
         self_changed = swap_in_new_code(root)
+        # Vor build_packages(): liegt das signierte MSI im Paketordner,
+        # baut der Watcher kein eigenes.
+        _, zeilen = signiertes_paket_uebernehmen(root, STATE_DIR / "packages")
+        for e in zeilen:
+            append_eintrag(status, e)
         if self_changed:
             append_log(status, "upd.log.watcher_renewed")
 

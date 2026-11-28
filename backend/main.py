@@ -42,6 +42,8 @@ import syslogfwd
 import totp
 import license
 import migrate
+import installpaket
+import release_sig
 import update_manager
 import github_update
 from checkmk import CheckmkClient, CheckmkError
@@ -2691,9 +2693,82 @@ AGENT_REQ_SRC = Path(__file__).resolve().parent.parent / "agent" / "requirements
 _paket_soll_cache: dict = {}
 
 
-def paket_soll(wurzel: Optional[Path] = None) -> Optional[dict]:
+def signiertes_paket(pkg_dir: Optional[Path] = None,
+                     version: Optional[str] = None) -> Optional[dict]:
+    """
+    Die Erklaerung zum signierten Windows-Agentenpaket der aktuellen
+    Agent-Version, wenn sie im Paketordner liegt und ihre Signatur passt.
+    None heisst: kein signiertes Paket (dann gilt der alte Weg).
+
+    Den SHA-256 des MSI prueft der Watcher beim Uebernehmen und der Agent
+    vor der Installation; hier nicht, weil die Frage bei jedem Abruf der
+    Hostliste gestellt wird und das MSI 18 MB misst.
+    """
+    pkg_dir = pkg_dir or PKG_DIR
+    version = version or _agent_version_gemerkt()
+    name = f"co37-agent-{version}.msi"
+    erk, sig = pkg_dir / (name + ".erklaerung"), pkg_dir / (name + ".erklaerung.sig")
+    # Zwischengespeichert ueber die Aenderungszeiten - die Frage kommt bei
+    # jedem Abruf der Hostliste, je Host (agent-stand misst das).
+    try:
+        schluessel = (str(erk), erk.stat().st_mtime_ns, sig.stat().st_mtime_ns)
+    except OSError:
+        return None
+    gemerkt = _signiert_cache.get(schluessel)
+    if gemerkt is not None:
+        return gemerkt[0]
+    ergebnis = _signiertes_paket_lesen(erk, sig, name, version)
+    _signiert_cache.clear()
+    _signiert_cache[schluessel] = (ergebnis,)
+    return ergebnis
+
+
+_signiert_cache: dict = {}
+_agent_version_cache: dict = {}
+
+
+def _agent_version_gemerkt() -> str:
+    """agent_source_version(), gemerkt ueber die Aenderungszeit von agent.py."""
+    try:
+        stempel = AGENT_SRC.stat().st_mtime_ns
+    except OSError:
+        return agent_source_version()
+    if _agent_version_cache.get("stempel") != stempel:
+        _agent_version_cache.update(stempel=stempel, wert=agent_source_version())
+    return _agent_version_cache["wert"]
+
+
+def _signiertes_paket_lesen(erk: Path, sig: Path, name: str,
+                            version: str) -> Optional[dict]:
+    try:
+        if erk.is_symlink() or sig.is_symlink() or not erk.is_file():
+            return None
+        if erk.stat().st_size > installpaket.MAX_BYTES:
+            return None
+        roh = erk.read_bytes()
+        daten = installpaket.lies_erklaerung(roh)
+        if daten["version"] != version or daten["datei"] != name:
+            return None
+        if release_sig.zwang():
+            pub = release_sig._oeffentlich()
+            if pub is None:
+                return None
+            installpaket.pruefe_signatur(roh, sig.read_text(encoding="ascii"), pub)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return daten
+
+
+def paket_soll(wurzel: Optional[Path] = None,
+               pkg_dir: Optional[Path] = None) -> Optional[dict]:
     """
     Was das aktuelle Paket mitbringen wuerde: Python-Fassung und Pins.
+
+    Liegt ein signiertes Paket vor (Installationsweg), gilt dessen
+    Erklaerung - sie beschreibt das MSI, das wirklich verteilt wird. Nur
+    ohne sie wird wie bisher aus build_msi.py und requirements.txt
+    abgeleitet. wurzel ist nur fuer die Pruefung da und schaltet die
+    Erklaerung ab, solange pkg_dir nicht ausdruecklich gesetzt ist.
 
     None heisst "nicht feststellbar" - fehlende Datei, nicht auswertbarer
     Inhalt. Dann bleibt jeder Host unbekannt, statt dass eine Vermutung
@@ -2703,8 +2778,12 @@ def paket_soll(wurzel: Optional[Path] = None) -> Optional[dict]:
     Inhalt aendert sich nur mit einem Update, die Frage stellt sich aber
     bei jedem Abruf der Hostliste.
 
-    wurzel ist nur fuer die Pruefung da.
     """
+    if wurzel is None or pkg_dir is not None:
+        erklaerung = signiertes_paket(pkg_dir)
+        if erklaerung:
+            return {"python": erklaerung["python"],
+                    "packages": dict(erklaerung["pakete"])}
     bm = (wurzel / "packaging" / "build_msi.py") if wurzel else BUILD_MSI_SRC
     req = (wurzel / "agent" / "requirements.txt") if wurzel else AGENT_REQ_SRC
     try:
@@ -2771,7 +2850,7 @@ def paket_gebaut_aktuell(verzeichnis: Optional[Path] = None,
     gemerkt = _paket_gebaut_cache.get("stand")
     if stempel is not None and gemerkt and gemerkt[0] == stempel:
         return gemerkt[1]
-    antwort = _paket_passt(pfad, agent_source_version())
+    antwort = _paket_passt(pfad, _agent_version_gemerkt())
     if stempel is not None:
         _paket_gebaut_cache["stand"] = (stempel, antwort)
     return antwort
