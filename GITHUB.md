@@ -162,3 +162,33 @@ python build_release.py 0.37.31
 ```
 
 Das alte Skript liegt noch daneben, wird aber nicht mehr verwendet.
+
+## Release mit signiertem Windows-Agentenpaket
+
+Seit dem Installationsweg (B-2026-11-17-01) baut der Herausgeber das
+Windows-MSI selbst und legt es signiert ins Release-ZIP
+(`agent-pakete/`). Server holen es mit dem Update, Agenten installieren es
+über CO-37, und jeder Agent prüft die Signatur selbst. Auf GitHub bleibt
+es bei einem `.zip` und einem `.zip.sig`.
+
+Das MSI entsteht unter Linux (`wixl`), signiert wird nur auf dem Rechner
+mit dem privaten Schlüssel. Deshalb in zwei Teilen:
+
+1. Signierrechner: `python build_release.py --nur-stempeln <version>`
+   setzt die vier Versionsstempel und baut noch nichts.
+2. Stempel committen und pushen.
+3. Linux-Baurechner: frischer Klon des Stempel-Commits in ein leeres
+   Verzeichnis, nicht die installierte Anlage und nicht ihr venv. Darin
+   `python3 packaging/build_msi.py --out <verzeichnis>`.
+4. Das MSI zum Signierrechner kopieren und den SHA-256 auf beiden Seiten
+   vergleichen.
+5. Signierrechner: `python build_release.py --msi <datei>`. Das packt das
+   MSI aus (`msiexec /a`, ohne Administratorrechte) und baut die
+   Laufzeit nach (`packaging/build_msi.py --nur-nutzlast`). Dann
+   vergleicht es jede Datei (`tools/msi-inhalt.py`); erst danach signiert
+   es die Erklärung und packt das ZIP. Weicht etwas ab, wird nichts
+   signiert. Abweichen darf nur `RECORD` in den `*.dist-info`-Ordnern.
+6. Hochladen, Digest abgleichen und taggen wie bei jedem Release.
+
+Ohne `--msi` entsteht das ZIP wie bisher, ohne `agent-pakete/`. Dann baut
+jeder Server sein MSI selbst.
