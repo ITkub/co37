@@ -1279,10 +1279,18 @@ async function sammelAuftraege(hosts, senden){
 }
 
 // Meldung zu einer Sammelaktion: was angelegt wurde, und getrennt davon,
-// was wegen "offline" uebersprungen wurde.
-function sammelMeldung(schluessel, r){
-  if (r.angelegt > 0) toast(t(schluessel, { anzahl: r.angelegt }));
-  if (r.offline > 0) toast(t("msg.skipped_offline", { anzahl: r.offline }), r.angelegt === 0);
+// was wegen "offline" uebersprungen wurde. Gab es gar keinen Host, wird
+// auch das gesagt - vorher blieb die Oberflaeche dann stumm, und ein Klick
+// sah aus wie keiner.
+//
+// melden ist nur fuer die Pruefreihe austauschbar.
+function sammelMeldung(schluessel, r, melden = toast){
+  if (r.angelegt + r.offline + r.fehler === 0){
+    melden(t("msg.sammel_leer"), true);
+    return;
+  }
+  if (r.angelegt > 0) melden(t(schluessel, { anzahl: r.angelegt }));
+  if (r.offline > 0) melden(t("msg.skipped_offline", { anzahl: r.offline }), r.angelegt === 0);
 }
 
 async function afterAction(){

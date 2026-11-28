@@ -241,6 +241,8 @@ const EXPORTS = "\nreturn { loadAgentsTab, loadCmk, loadCmkForm, copy, fmtSize, 
   + "setLastAction: (o) => { LAST_ACTION = o; }, removeArea, t, fmtTime, "
   + "bundledNote, bundledDiffText, laufzeitNote, laufzeitDiffText, "
   + "LAUFZEIT_VON_HAND, sammelAuftraege, "
+  + "sammelMeldung: typeof sammelMeldung !== 'undefined' ? sammelMeldung : null, "
+  + "scanAll, scanPatchAll, "
   + "setAgentVer: (v) => { AGENT_VER = v; }, setActive: (a) => { ACTIVE = a; } };";
 const wrapped = new Function(script + EXPORTS);
 let api;
@@ -2149,6 +2151,38 @@ global.setTimeout = origSetTimeout;
     }
   } else {
     check("sammelAuftraege() ist exportiert", false, typeof api.sammelAuftraege);
+  }
+
+  console.log("\n=== Meldung der Sammelaktionen ===");
+  if (typeof api.sammelMeldung === "function") {
+    const gemeldet = [];
+    const melden = (text, fehler) => gemeldet.push({ text, fehler: !!fehler });
+    api.setzeSprache("de");
+    api.sammelMeldung("msg.scan_many", { angelegt: 3, offline: 0, fehler: 0 }, melden);
+    check("sammelMeldung: 3 angelegt ergibt eine Meldung mit der Zahl",
+          gemeldet.length === 1 && gemeldet[0].text.includes("3") && !gemeldet[0].fehler,
+          gemeldet);
+    gemeldet.length = 0;
+    api.sammelMeldung("msg.scan_many", { angelegt: 0, offline: 2, fehler: 0 }, melden);
+    check("sammelMeldung: nur offline ergibt eine Fehlermeldung",
+          gemeldet.length === 1 && gemeldet[0].fehler && gemeldet[0].text.includes("2"),
+          gemeldet);
+    gemeldet.length = 0;
+    api.sammelMeldung("msg.scan_many", { angelegt: 2, offline: 1, fehler: 0 }, melden);
+    check("sammelMeldung: angelegt und offline ergeben zwei Meldungen, keine als Fehler",
+          gemeldet.length === 2 && !gemeldet[1].fehler, gemeldet);
+    gemeldet.length = 0;
+    api.sammelMeldung("msg.scan_many", { angelegt: 0, offline: 0, fehler: 0 }, melden);
+    check("sammelMeldung: leere Hostliste wird gemeldet",
+          gemeldet.length === 1 && gemeldet[0].fehler
+          && !gemeldet[0].text.startsWith("msg."), gemeldet);
+  } else {
+    check("sammelMeldung() ist exportiert", false, typeof api.sammelMeldung);
+  }
+  for (const [name, fn] of [["scanAll", api.scanAll], ["scanPatchAll", api.scanPatchAll],
+                            ["scanArea", api.scanArea], ["patchArea", api.patchArea]]) {
+    check(`${name} gibt ohneToast409 mit`,
+          typeof fn === "function" && String(fn).includes("ohneToast409: true"), name);
   }
 
   console.log(`\nFehler: ${fails}`);
