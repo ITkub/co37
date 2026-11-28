@@ -986,6 +986,154 @@ with _Session(main.engine) as s:
     main.PKG_DIR = pkg_b
 
 # ----------------------------------------------------------------------
+print("--- Teil 2: Sammelaktion mit Pilot ---")
+
+import json as _json  # noqa: E402
+
+SOLL_STAND = {"python": "3.99.1", "packages": {"certifi": "2099.1.1", "idna": "9.9"}}
+_echt_gebaut = main.paket_gebaut_aktuell
+main.paket_gebaut_aktuell = lambda *a, **k: True
+_echt_jetzt = main.utcnow
+_uhr = {"versatz": timedelta(0)}
+main.utcnow = lambda: _echt_jetzt() + _uhr["versatz"]
+
+
+def jobs_von(hid):
+    with _Session(main.engine) as s:
+        return [j for j in s.exec(_select(models.Job).where(
+            models.Job.host_id == hid, models.Job.job_type == "install")).all()]
+
+
+def herzschlag(hid, stand=None):
+    """Was der Heartbeat fuer die Staffelung tut: melden, dann weiter."""
+    with _Session(main.engine) as s:
+        h = s.get(models.Host, hid)
+        h.last_seen = main.utcnow()
+        if stand is not None:
+            h.bundled = stand
+        s.add(h)
+        main._install_roll_weiter(s, h)
+        s.commit()
+
+
+def auftrag_beenden(hid, zustand="done"):
+    with _Session(main.engine) as s:
+        for j in s.exec(_select(models.Job).where(
+                models.Job.host_id == hid, models.Job.job_type == "install")).all():
+            if j.state in ("pending", "running"):
+                j.state = zustand
+                s.add(j)
+        s.commit()
+
+
+def roll():
+    with _Session(main.engine) as s:
+        roh = main._setting(s, "install_roll")
+    return _json.loads(roh) if roh else None
+
+
+def sammel(ids, wer=ADMIN):
+    with _Session(main.engine) as s:
+        try:
+            return 200, main.install_rollout(main.InstallRollout(host_ids=ids),
+                                             None, wer, s)
+        except HTTPException as exc:
+            return exc.status_code, exc.detail
+
+
+a, _ = host_neu()
+b, _ = host_neu()
+c, _ = host_neu(online=False)
+code, antwort = sammel([a, b, c])
+check("Sammelaktion laeuft", code == 200, (code, antwort))
+check("nur der Pilot bekommt sofort einen Auftrag",
+      len(jobs_von(a)) == 1 and not jobs_von(b) and not jobs_von(c),
+      (len(jobs_von(a)), len(jobs_von(b)), len(jobs_von(c))))
+check("Pilot ist der erste berechtigte Host", (roll() or {}).get("pilot") == a, roll())
+
+auftrag_beenden(a)
+herzschlag(a, SOLL_STAND)
+_uhr["versatz"] = timedelta(minutes=14)
+herzschlag(a, SOLL_STAND)
+herzschlag(b)
+check("nach 14 Minuten Bestaetigung noch kein weiterer Auftrag", not jobs_von(b))
+_uhr["versatz"] = timedelta(minutes=16)
+herzschlag(a, SOLL_STAND)
+herzschlag(b)
+check("nach der Bestaetigungszeit bekommt der naechste Host seinen Auftrag",
+      len(jobs_von(b)) == 1, len(jobs_von(b)))
+check("der Host, der offline war, noch nicht", not jobs_von(c))
+herzschlag(c)
+check("... erst bei seinem naechsten Heartbeat", len(jobs_von(c)) == 1)
+_uhr["versatz"] = timedelta(0)
+
+# Pilot meldet nach dem Auftrag einen abweichenden Stand: Zaehler beginnt neu
+p2, _ = host_neu()
+q2, _ = host_neu()
+code, _ = sammel([p2, q2])
+auftrag_beenden(p2)
+herzschlag(p2, SOLL_STAND)
+_uhr["versatz"] = timedelta(minutes=10)
+herzschlag(p2, {"python": "3.14.10", "packages": {"certifi": "1.0"}})
+_uhr["versatz"] = timedelta(minutes=20)
+herzschlag(p2, SOLL_STAND)
+herzschlag(q2)
+check("abweichender Stand setzt die Bestaetigung zurueck", not jobs_von(q2))
+_uhr["versatz"] = timedelta(0)
+
+# Pilot scheitert
+p3, _ = host_neu()
+q3, _ = host_neu()
+code, _ = sammel([p3, q3])
+auftrag_beenden(p3, "failed")
+herzschlag(p3)
+_uhr["versatz"] = timedelta(minutes=30)
+herzschlag(q3)
+check("gescheiterter Pilot: kein weiterer Host bekommt einen Auftrag", not jobs_von(q3))
+check("... und der Zustand bleibt sichtbar", (roll() or {}).get("zustand") == "failed",
+      roll())
+_uhr["versatz"] = timedelta(0)
+
+# Pilot aus den Einstellungen
+p4, _ = host_neu()
+q4, _ = host_neu()
+with _Session(main.engine) as s:
+    main.set_setting(s, "agent_pilot_host", str(q4))
+    s.commit()
+code, _ = sammel([p4, q4])
+check("agent_pilot_host wird Pilot, wenn er in der Auswahl ist",
+      (roll() or {}).get("pilot") == q4 and jobs_von(q4) and not jobs_von(p4), roll())
+with _Session(main.engine) as s:
+    main.set_setting(s, "agent_pilot_host", "")
+    s.commit()
+
+# Neue Paketversion verwirft die Staffelung
+with _Session(main.engine) as s:
+    stand = _json.loads(main._setting(s, "install_roll"))
+    stand["version"] = "0.0.1"
+    main.set_setting(s, "install_roll", _json.dumps(stand))
+    s.commit()
+herzschlag(p4)
+check("eine neue Paketversion verwirft die alte Staffelung", roll() is None, roll())
+
+code, wert = sammel([])
+check("leere Hostliste: 422 mit Text", code == 422 and wert, (code, wert))
+code, wert = sammel([a], NUTZER)
+check("Sammelaktion nur fuer Administratoren", code == 403, code)
+lx, _ = host_neu(os_type="linux")
+code, wert = sammel([lx])
+check("kein berechtigter Host in der Auswahl: 409 mit Text",
+      code == 409 and wert, (code, wert))
+
+quelle_m = (WURZEL / "backend" / "main.py").read_text(encoding="utf-8")
+_hb = quelle_m[quelle_m.find("def agent_heartbeat"):]
+check("der Heartbeat ruft _install_roll_weiter() auf",
+      "_install_roll_weiter(session, host)" in _hb[:_hb.find("\ndef ")])
+
+main.utcnow = _echt_jetzt
+main.paket_gebaut_aktuell = _echt_gebaut
+
+# ----------------------------------------------------------------------
 print()
 print("Alle Pruefungen bestanden." if not fails
       else f"{fails} Pruefung(en) fehlgeschlagen.")

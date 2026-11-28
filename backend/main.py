@@ -3426,6 +3426,10 @@ def agent_heartbeat(
             advance_agent_rollout(session)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            _install_roll_weiter(session, host)
+        except Exception:  # noqa: BLE001
+            pass
 
     if host.approval_state != ApprovalState.approved:
         session.commit()
@@ -4804,6 +4808,148 @@ def _install_dateien(host) -> tuple:
     if msi.is_symlink() or not msi.is_file():
         raise HTTPException(404, "Kein signiertes Windows-Paket im Release")
     return erk, sig, msi
+
+
+class InstallRollout(BaseModel):
+    host_ids: list[KennungFeld] = PydField(default_factory=list, max_length=5000)
+
+
+INSTALL_ROLL = "install_roll"
+_INSTALL_SYSTEM = None
+
+
+def _install_system():
+    """Wer im Protokoll steht, wenn die Staffelung selbst Auftraege anlegt."""
+    global _INSTALL_SYSTEM
+    if _INSTALL_SYSTEM is None:
+        _INSTALL_SYSTEM = Principal("install-staffelung", Role.admin)
+    return _INSTALL_SYSTEM
+
+
+def _install_auftrag(session: Session, host, wer: str, request=None) -> Job:
+    job = Job(host_id=host.id, job_type=JobType.install, params={},
+              expires_at=utcnow() + timedelta(hours=1))
+    session.add(job)
+    audit(session, wer, "job.install", host.hostname, request)
+    return job
+
+
+def _install_roll_lesen(session: Session) -> Optional[dict]:
+    roh = _setting(session, INSTALL_ROLL)
+    if not roh:
+        return None
+    try:
+        stand = json.loads(roh)
+    except ValueError:
+        return None
+    return stand if isinstance(stand, dict) else None
+
+
+def _install_roll_schreiben(session: Session, stand: Optional[dict]):
+    set_setting(session, INSTALL_ROLL, json.dumps(stand) if stand else "")
+
+
+@app.post("/api/v1/install-rollout", dependencies=[Depends(require_login)])
+def install_rollout(payload: InstallRollout, request: Request,
+                    who: Principal = Depends(require_login),
+                    session: Session = Depends(get_session)):
+    """
+    Sammelaktion "Pakete installieren": zuerst ein Pilot, die uebrigen erst,
+    wenn der Pilot den erwarteten Stand PILOT_BESTAETIGUNG_MINUTEN lang
+    meldet (Muster A6). Weiter geht es im Heartbeat, ohne Hintergrunddienst
+    (_install_roll_weiter).
+    """
+    if not who.is_admin:
+        raise HTTPException(403, "Nur fuer Administratoren")
+    ids = list(dict.fromkeys(payload.host_ids))
+    if not ids:
+        raise HTTPException(422, "Keine Hosts ausgewaehlt.")
+    daten = signiertes_paket()
+    if daten is None:
+        raise HTTPException(409, "Kein signiertes Windows-Paket im Release.")
+    hosts = [h for h in (session.get(Host, i) for i in ids) if h is not None]
+    berechtigt = [h for h in hosts if install_ablehnung(h, who, session) is None]
+    if not berechtigt:
+        raise HTTPException(409, "Kein Host in der Auswahl kann das Paket jetzt "
+                                 "bekommen (Windows, online, Agent aktuell, "
+                                 "kein offener Auftrag).")
+    wunsch = roll_settings(session).get("agent_pilot_host", "")
+    pilot = next((h for h in berechtigt if str(h.id) == str(wunsch)), berechtigt[0])
+    # Vor dem Anlegen festhalten: der Auftrag des Piloten muss "seit Beginn"
+    # zaehlen, und sein created_at liegt sonst knapp davor.
+    begin = utcnow()
+    _install_auftrag(session, pilot, who.name, request)
+    offen = [h.id for h in hosts if h.id != pilot.id]
+    _install_roll_schreiben(session, {
+        "version": daten["version"], "pilot": pilot.id, "offen": offen,
+        "zustand": "pilot", "pilot_seit": "", "begin": begin.isoformat()})
+    audit(session, who.name, "install.rollout",
+          f"Pilot {pilot.hostname}, danach {len(offen)} weitere", request)
+    session.commit()
+    return {"pilot": pilot.hostname, "offen": len(offen)}
+
+
+def _install_roll_weiter(session: Session, host) -> None:
+    """
+    Fuehrt die Staffelung des Installationswegs fort - je Heartbeat fuer
+    genau den Host, der sich gerade meldet. Ohne Hintergrunddienst
+    (Architekturentscheidung "keine Scheduler-Daemons").
+    """
+    stand = _install_roll_lesen(session)
+    if not stand:
+        return
+    daten = signiertes_paket()
+    if daten is None or daten["version"] != stand.get("version"):
+        # Eine neue Paketversion verwirft die alte Staffelung: ihr Pilot
+        # hat ein anderes Paket bestaetigt.
+        _install_roll_schreiben(session, None)
+        return
+    zustand = stand.get("zustand")
+    jetzt = utcnow()
+
+    if zustand == "pilot" and host.id == stand.get("pilot"):
+        try:
+            begin = ensure_utc(datetime.fromisoformat(stand.get("begin", "")))
+        except ValueError:
+            begin = jetzt
+        letzter = session.exec(select(Job).where(
+            Job.host_id == host.id, Job.job_type == JobType.install,
+            Job.created_at >= begin).order_by(Job.created_at.desc())).first()
+        if letzter is not None and letzter.state == JobState.failed:
+            stand["zustand"] = "failed"
+            _install_roll_schreiben(session, stand)
+            return
+        if letzter is not None and letzter.state == JobState.done \
+                and bundled_vergleich(host)[0] == "gleich":
+            seit = stand.get("pilot_seit")
+            if not seit:
+                stand["pilot_seit"] = jetzt.isoformat()
+                _install_roll_schreiben(session, stand)
+                return
+            try:
+                erstmals = ensure_utc(datetime.fromisoformat(seit))
+            except ValueError:
+                erstmals = jetzt
+            if (jetzt - erstmals).total_seconds() / 60 >= PILOT_BESTAETIGUNG_MINUTEN:
+                stand["zustand"] = "rest" if stand.get("offen") else "done"
+                stand["pilot_seit"] = ""
+                _install_roll_schreiben(session, stand)
+            return
+        if stand.get("pilot_seit"):
+            stand["pilot_seit"] = ""
+            _install_roll_schreiben(session, stand)
+        return
+
+    if zustand == "rest" and host.id in (stand.get("offen") or []):
+        grund = install_ablehnung(host, _install_system(), session)
+        if grund is None:
+            _install_auftrag(session, host, _install_system().name)
+            stand["offen"].remove(host.id)
+        elif grund[0] == 422:
+            stand["offen"].remove(host.id)  # kein Windows-Host, wird es nie
+        if not stand["offen"]:
+            stand["zustand"] = "done"
+        _install_roll_schreiben(session, stand)
 
 
 @app.get("/api/v1/agent/install-package")
