@@ -3103,6 +3103,10 @@ def install_art(erklaerung: dict, installiert: Optional[str],
 # nur TrustedInstaller, SYSTEM und Administratoren.
 INSTALL_ORDNER = r"C:\Program Files\CO37\installation"
 AUFGABE_INSTALL = "CO37Installation"
+# Laeuft die Aufgabe laenger, haengt msiexec: sie wird beendet, der Auftrag
+# scheitert. Gemessen dauert eine Reparatur unter einer Minute; die Frist
+# liegt unter JOB_MAX_RUNTIME (30 min) des Servers.
+INSTALL_FRIST = 20 * 60
 _MSIEXEC = r"C:\Windows\System32\msiexec.exe"
 _SID_DARF_SCHREIBEN = {
     "S-1-5-18",                                                        # SYSTEM
@@ -3222,7 +3226,7 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
     _schreibe_ersetzend(ziel / "auftrag.json", json.dumps({
         "job_id": int(job_id), "art": art, "version": version,
         "python": erklaerung["python"], "pakete": erklaerung["pakete"],
-        "angelegt": time.time()}).encode("utf-8"))
+        "angelegt": time.time(), "boot": boot_time()}).encode("utf-8"))
     (ziel / "msiexec.log").unlink(missing_ok=True)
     schtasks = _sys32("schtasks.exe")
     code, out = run([schtasks, "/Create", "/TN", AUFGABE_INSTALL, "/SC", "ONCE",
@@ -3237,8 +3241,9 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
         raise ValueError(f"Aufgabe nicht gestartet: {out.strip()[-200:]}")
 
 
-def _install_aufraeumen(ziel: Path):
-    run([_sys32("schtasks.exe"), "/Delete", "/TN", AUFGABE_INSTALL, "/F"], timeout=60)
+def _install_aufraeumen(ziel: Path, aufgabe: bool = True):
+    if aufgabe:
+        run([_sys32("schtasks.exe"), "/Delete", "/TN", AUFGABE_INSTALL, "/F"], timeout=60)
     for pfad in list(ziel.glob("co37-agent-*.msi")) + [ziel / "auftrag.json"]:
         try:
             pfad.unlink()
@@ -3247,18 +3252,38 @@ def _install_aufraeumen(ziel: Path):
 
 
 def aufgabe_zustand() -> tuple[str, Optional[int]]:
-    """(Zustand, LastTaskResult) der einmaligen Aufgabe; ("fehlt", None)."""
-    skript = (f"$t = Get-ScheduledTask -TaskName '{AUFGABE_INSTALL}' -ErrorAction SilentlyContinue\n"
+    """
+    (Zustand, LastTaskResult) der einmaligen Aufgabe im Wurzelordner.
+      ("fehlt", None)      die Aufgabe gibt es ausdruecklich nicht;
+      ("unbekannt", None)  Abfrage gescheitert - dann geschieht NICHTS,
+                           ein Lesefehler darf keinen Auftrag scheitern lassen;
+      ("fremd", e)         gleichnamige Aufgabe, die nicht als SYSTEM laeuft.
+    """
+    skript = ("$t = Get-ScheduledTask -TaskPath '\\' "
+              f"-TaskName '{AUFGABE_INSTALL}' -ErrorAction SilentlyContinue\n"
               "if (-not $t) { '{\"z\":\"fehlt\"}' } else {\n"
-              f"  $i = Get-ScheduledTaskInfo -TaskName '{AUFGABE_INSTALL}'\n"
-              "  @{ z = [string]$t.State; e = [long]$i.LastTaskResult } | ConvertTo-Json -Compress }\n")
+              "  $i = $t | Get-ScheduledTaskInfo\n"
+              "  $u = [string]$t.Principal.UserId\n"
+              "  try { $s = (New-Object System.Security.Principal.NTAccount($u))"
+              ".Translate([System.Security.Principal.SecurityIdentifier]).Value }"
+              " catch { $s = $u }\n"
+              "  @{ z = [string]$t.State; e = [long]$i.LastTaskResult; s = $s }"
+              " | ConvertTo-Json -Compress }\n")
     code, out = powershell(skript, timeout=60)
     zeile = next((z for z in reversed(out.splitlines()) if z.strip().startswith("{")), "")
+    if code != 0 or not zeile:
+        return "unbekannt", None
     try:
         daten = json.loads(zeile)
-        return str(daten.get("z", "fehlt")), (int(daten["e"]) if "e" in daten else None)
-    except (ValueError, TypeError):
-        return "fehlt", None
+        zustand = str(daten["z"])
+        if zustand == "fehlt":
+            return "fehlt", None
+        ergebnis = int(daten["e"])
+    except (ValueError, TypeError, KeyError):
+        return "unbekannt", None
+    if daten.get("s") != "S-1-5-18":
+        return "fremd", ergebnis
+    return zustand, ergebnis
 
 
 def _protokoll_ende(pfad: Path, zeichen: int = 1500) -> str:
@@ -3283,33 +3308,62 @@ def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
             beim Neustart ersetzt, eine Pruefung jetzt waere falsch
             negativ. Bis dahin meldet der Host einen starken Neustartgrund;
       sonst failed mit dem Wert und dem Ende des msiexec-Protokolls.
-    Laeuft die Aufgabe noch, geschieht nichts (Pruefung beim naechsten Start).
+    Laeuft die Aufgabe noch, beendet sich der Agent (sys.exit); nach
+    INSTALL_FRIST wird sie beendet und der Auftrag scheitert. Ist der
+    Zustand nicht lesbar, geschieht nichts.
     """
     ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
     marke = ziel / "auftrag.json"
     if marke.is_symlink() or not marke.is_file():
         return None
     zustand, ergebnis = aufgabe_zustand()
-    if zustand == "Running":
+    if zustand == "unbekannt":
+        log("Zustand der Aufgabe CO37Installation nicht lesbar - "
+            "Abschluss beim naechsten Start.", err=True)
         return None
     try:
         auftrag = json.loads(marke.read_text(encoding="utf-8"))
         job_id = int(auftrag["job_id"])
     except (ValueError, KeyError, TypeError, OSError):
         log("Markierung einer Installation unlesbar - verworfen.", err=True)
-        _install_aufraeumen(ziel)
+        _install_aufraeumen(ziel, aufgabe=zustand not in ("fremd", "Running"))
         return None
+    if zustand == "Running":
+        try:
+            alter = time.time() - float(auftrag.get("angelegt", 0))
+        except (TypeError, ValueError):
+            alter = INSTALL_FRIST
+        if alter < INSTALL_FRIST:
+            # msiexec ersetzt gerade die Dateien dieses Agenten. Weiterlaufen
+            # hielte sie offen (M3) - beenden, der Dienst startet neu.
+            log("Installation laeuft noch - Agent beendet sich.")
+            sys.exit(0)
+        run([_sys32("schtasks.exe"), "/End", "/TN", AUFGABE_INSTALL], timeout=60)
     ende = _protokoll_ende(ziel / "msiexec.log")
     status, fehler, ergebnis_daten, neustart = "failed", None, {}, False
-    if zustand == "fehlt":
+    try:
+        damals = float(auftrag.get("boot") or 0)
+    except (TypeError, ValueError):
+        damals = 0.0
+    jetzt = boot_time()
+    neu_gestartet = bool(jetzt and damals and abs(jetzt - damals) > 120)
+    if zustand == "Running":
+        fehler = (f"Die Installation lief laenger als {INSTALL_FRIST // 60} Minuten "
+                  f"und wurde beendet. Ende des Protokolls:\n{ende}")
+    elif zustand == "fremd":
+        fehler = ("Eine Aufgabe CO37Installation laeuft nicht als SYSTEM - "
+                  "sie wurde nicht ausgefuehrt und bleibt unangetastet.")
+    elif zustand == "fehlt":
         fehler = "Die Aufgabe CO37Installation fehlt."
-    elif ergebnis == 3010:
+    elif ergebnis == 3010 and not neu_gestartet:
         status, neustart = "done", True
         ergebnis_daten = {"art": auftrag.get("art"), "version": auftrag.get("version"),
                           "hinweis": "Neustart ausstehend"}
         _schreibe_ersetzend(ziel / "neustart-ausstehend.json",
                             json.dumps({"boot": boot_time()}).encode("utf-8"))
-    elif ergebnis == 0:
+    elif ergebnis in (0, 3010):
+        # 3010 nach einem Neustart: die Dateien sind ersetzt, der Stand
+        # ist pruefbar, eine Neustartmarke waere falsch.
         stand = bundled_stand() or {}
         laufzeit = laufzeit_pruefen() or {}
         if (stand.get("python") == auftrag.get("python")
@@ -3323,7 +3377,7 @@ def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
                       f"Ende des Protokolls:\n{ende}")
     else:
         fehler = f"msiexec endete mit {ergebnis}. Ende des Protokolls:\n{ende}"
-    _install_aufraeumen(ziel)
+    _install_aufraeumen(ziel, aufgabe=zustand != "fremd")
     return {"job_id": job_id, "report_id": uuid.uuid4().hex, "state": status,
             "log": "", "error": fehler, "result": ergebnis_daten,
             "reboot_required": neustart}

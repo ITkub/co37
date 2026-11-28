@@ -426,11 +426,25 @@ def msi_pruefen(msi: Path) -> tuple:
                             HIER / "backend" / "release_key.pub")
 
 
-def agent_pakete_anlegen(msi: Path, version: str):
+def msi_kopieren(msi: Path, version: str) -> Path:
     """
-    Legt agent-pakete/ mit MSI, Erklaerung und Signatur an und prueft die
-    Signatur gegen den ausgelieferten Schluessel - denselben, den der
-    Agent spaeter benutzt.
+    Kopiert das MSI nach agent-pakete/, BEVOR es geprueft wird. Geprueft,
+    gehasht und signiert wird danach nur diese Kopie: wer die Quelldatei
+    nach der Pruefung tauscht, aendert nichts mehr am Paket.
+    """
+    ziel = HIER / AGENT_PAKETE
+    shutil.rmtree(ziel, ignore_errors=True)
+    ziel.mkdir()
+    kopie = ziel / f"co37-agent-{version}.msi"
+    shutil.copyfile(msi, kopie)
+    return kopie
+
+
+def agent_pakete_anlegen(kopie: Path, version: str):
+    """
+    Legt neben der gepruefften Kopie (msi_kopieren) Erklaerung und Signatur
+    an und prueft die Signatur gegen den ausgelieferten Schluessel -
+    denselben, den der Agent spaeter benutzt.
     """
     sys.path.insert(0, str(HIER / "backend"))
     import installpaket  # noqa: E402
@@ -439,12 +453,8 @@ def agent_pakete_anlegen(msi: Path, version: str):
     bm = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bm)
 
-    ziel = HIER / AGENT_PAKETE
-    shutil.rmtree(ziel, ignore_errors=True)
-    ziel.mkdir()
-    name = f"co37-agent-{version}.msi"
-    kopie = ziel / name
-    shutil.copyfile(msi, kopie)
+    ziel = kopie.parent
+    name = kopie.name
     pins = bm.lies_pins((HIER / "agent" / "requirements.txt")
                         .read_text(encoding="utf-8"))
     erklaerung = ziel / (name + ".erklaerung")
@@ -526,6 +536,12 @@ def main():
     # nicht dazu - sie prueft nach, was setze_versionen() geschrieben hat.
     pruefe_keine_geheimnisse()
 
+    # agent-pakete/ ist Arbeitsordner und wird gleich geleert; ein MSI
+    # darin waere danach weg.
+    if a.msi and (HIER / AGENT_PAKETE).resolve() in Path(a.msi).resolve().parents:
+        fehler(f"Das MSI liegt in {AGENT_PAKETE}/, dem Arbeitsordner dieses "
+               "Skripts - bitte von ausserhalb angeben.")
+
     # Altbestand weg, bevor irgendetwas gesammelt wird.
     shutil.rmtree(HIER / AGENT_PAKETE, ignore_errors=True)
 
@@ -557,7 +573,10 @@ def main():
         msi = Path(a.msi)
         if not msi.is_file():
             fehler(f"MSI nicht gefunden: {msi}")
+        msi = msi_kopieren(msi, version)
         abweichungen, msi_version = msi_pruefen(msi)
+        if abweichungen or msi_version != version:
+            shutil.rmtree(HIER / AGENT_PAKETE, ignore_errors=True)
         if abweichungen:
             fehler("Das MSI passt nicht zu den Quellen und wird nicht "
                    "signiert:\n  " + "\n  ".join(abweichungen[:20]))

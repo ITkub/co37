@@ -781,7 +781,10 @@ def signiertes_paket_uebernehmen(root: Path,
         return ablehnen("SHA-256 des MSI passt nicht zur Erklaerung")
 
     pkg_dir.mkdir(parents=True, exist_ok=True)
-    for n in sorted(erwartet):
+    # Die Erklaerung zuletzt: nach ihr richten sich Backend und Bau
+    # (--deb-only). Scheitert ein Schritt, gehen alle drei wieder weg -
+    # eine halbe Uebernahme waere ein Paket ohne Signatur oder ohne MSI.
+    for n in (name, name + ".erklaerung.sig", name + ".erklaerung"):
         fd, tmp = tempfile.mkstemp(dir=pkg_dir, prefix=".uebernahme-")
         try:
             with os.fdopen(fd, "wb") as fh, (quelle / n).open("rb") as src:
@@ -790,6 +793,11 @@ def signiertes_paket_uebernehmen(root: Path,
             os.replace(tmp, pkg_dir / n)
         except OSError as exc:
             Path(tmp).unlink(missing_ok=True)
+            for rest in erwartet:
+                try:
+                    (pkg_dir / rest).unlink()
+                except FileNotFoundError:
+                    pass
             return ablehnen(f"Kopieren fehlgeschlagen: {exc}")
     zeilen.append(eintrag("pkg.log.signed_msi", datei=name))
     return True, zeilen
