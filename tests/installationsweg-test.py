@@ -311,6 +311,10 @@ def marke(work):
 
 bm.nutzlast_bauen = marke
 bm.shutil.which = lambda name: "/usr/bin/" + name
+# build() schreibt neben HERE (WiX-Beschreibung, Bauordner). Ohne diese
+# Umlenkung landete ein fehlgeschlagener Lauf im echten packaging/.
+(TMP / "pkg").mkdir()
+bm.HERE = TMP / "pkg"
 getroffen = False
 try:
     bm.build("0.0.0", TMP / "aus")
@@ -323,6 +327,7 @@ check("build() baut die Nutzlast ueber nutzlast_bauen()", getroffen)
 # ----------------------------------------------------------------------
 print("--- Teil 1: Inhalt der MSI (tools/msi-inhalt.py) ---")
 
+import hashlib  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
 
@@ -501,6 +506,141 @@ befehl = mi.auszug_befehl(Path("p.msi"), Path("aus"), Path("a.log"))
 check("Auszug ueber msiexec /a als Argumentliste",
       befehl == [mi.MSIEXEC, "/a", "p.msi", "/qn", "TARGETDIR=aus",
                  "/L*v", "a.log"], befehl)
+
+# ----------------------------------------------------------------------
+print("--- Teil 1: build_release.py zweigeteilt ---")
+
+import zipfile as _zip  # noqa: E402
+
+
+def repo_kopie(name: str) -> Path:
+    """Arbeitskopie fuer einen Bau - der echte Stand wird nie gestempelt."""
+    ziel = TMP / name
+    shutil.copytree(WURZEL, ziel, ignore=shutil.ignore_patterns(
+        ".git", ".venv", "venv", ".superpowers", "__pycache__", "*.zip",
+        "*.zip.sig", "state", "data", "cache", "_msi_build"))
+    oeffentlich = privat.public_key().public_bytes(
+        __import__("cryptography.hazmat.primitives.serialization",
+                   fromlist=["Encoding"]).Encoding.Raw,
+        __import__("cryptography.hazmat.primitives.serialization",
+                   fromlist=["PublicFormat"]).PublicFormat.Raw)
+    (ziel / "backend" / "release_key.pub").write_text(b64(oeffentlich) + "\n")
+    return ziel
+
+
+def bau(kopie: Path, argv: list, msi_ergebnis=None):
+    """build_release.main() in der Kopie. Rueckgabe: (Exitcode, Ausgabe)."""
+    import contextlib
+    import io
+    spec = importlib.util.spec_from_file_location(
+        f"co37_br_{kopie.name}", kopie / "build_release.py")
+    br = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(br)
+    if msi_ergebnis is not None:
+        br.msi_pruefen = lambda msi: msi_ergebnis
+    alt_argv, alt_env = sys.argv, dict(os.environ)
+    sys.argv = ["build_release.py"] + argv
+    os.environ.update(CO37_LICENSE_HOME=str(heim), CO37_RELEASE_PASSPHRASE=PW)
+    puffer = io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(puffer):
+            br.main()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        if not isinstance(exc.code, int) and exc.code:
+            puffer.write(str(exc.code))
+    finally:
+        sys.argv = alt_argv
+        os.environ.clear()
+        os.environ.update(alt_env)
+    return code, puffer.getvalue()
+
+
+def stempel(kopie: Path) -> dict:
+    return {
+        "VERSION": (kopie / "backend" / "VERSION").read_text().strip(),
+        "agent": re.search(r'^AGENT_VERSION = "(.*?)"', (kopie / "agent" /
+                           "agent.py").read_text(), re.M).group(1),
+    }
+
+
+k = repo_kopie("bau-stempeln")
+code, aus = bau(k, ["--nur-stempeln", "9.9.9"])
+check("--nur-stempeln laeuft durch", code == 0, aus[-200:])
+check("--nur-stempeln setzt die Versionen",
+      stempel(k) == {"VERSION": "9.9.9", "agent": "9.9.9"}, stempel(k))
+check("--nur-stempeln legt kein ZIP an", not list(k.glob("co37_v*.zip")))
+check("--nur-stempeln signiert agent.py nicht",
+      not (k / "agent" / "agent.py.sig").exists())
+
+msi_attrappe = TMP / "co37-agent-9.9.9.msi"
+msi_attrappe.write_bytes(os.urandom(18 * 1024 * 1024))
+
+k = repo_kopie("bau-falsch")
+bau(k, ["--nur-stempeln", "9.9.9"])
+code, aus = bau(k, ["--msi", str(msi_attrappe)], msi_ergebnis=([], "9.9.8"))
+check("--msi mit falscher MSI-Version bricht ab", code != 0, aus[-200:])
+check("... ohne ZIP", not list(k.glob("co37_v*.zip")))
+
+k = repo_kopie("bau-abw")
+bau(k, ["--nur-stempeln", "9.9.9"])
+code, aus = bau(k, ["--msi", str(msi_attrappe)],
+                msi_ergebnis=(["fremde Datei: python/evil.py"], "9.9.9"))
+check("--msi bricht bei Abweichung im Inhalt ab", code != 0, aus[-200:])
+check("... vor dem Signieren (keine .sig, kein ZIP)",
+      not list(k.glob("co37_v*")) and not (k / "agent" / "agent.py.sig").exists()
+      and not (k / "agent-pakete").exists())
+
+k = repo_kopie("bau-ohne-stempel")
+code, aus = bau(k, ["--msi", str(msi_attrappe)], msi_ergebnis=([], "9.9.9"))
+check("--msi ohne vorher gestempelte Version bricht ab", code != 0, aus[-200:])
+
+k = repo_kopie("bau-gut")
+bau(k, ["--nur-stempeln", "9.9.9"])
+code, aus = bau(k, ["--msi", str(msi_attrappe), "--kein-archiv"],
+                msi_ergebnis=([], "9.9.9"))
+check("--msi laeuft durch", code == 0, aus[-300:])
+zips = list(k.glob("co37_v9_9_9.zip"))
+check("ZIP entstanden", len(zips) == 1)
+if zips:
+    with _zip.ZipFile(zips[0]) as zf:
+        namen = set(zf.namelist())
+        pfx = "agent-pakete/co37-agent-9.9.9.msi"
+        check("ZIP enthaelt MSI, Erklaerung und Signatur",
+              {pfx, pfx + ".erklaerung", pfx + ".erklaerung.sig"} <= namen,
+              sorted(n for n in namen if n.startswith("agent-pakete")))
+        check("agent-pakete enthaelt nichts sonst",
+              len([n for n in namen if n.startswith("agent-pakete/")]) == 3)
+        if pfx + ".erklaerung" in namen:
+            erk = zf.read(pfx + ".erklaerung")
+            daten = installpaket.lies_erklaerung(erk)
+            check("Erklaerung nennt den SHA-256 der MSI",
+                  daten["sha256"] == hashlib.sha256(zf.read(pfx)).hexdigest())
+            check("MSI im ZIP ist byte-gleich mit der uebergebenen",
+                  zf.read(pfx) == msi_attrappe.read_bytes())
+            erw = {bm2.normname(n): v for n, v in bm2.lies_pins(
+                (k / "agent" / "requirements.txt").read_text()).items()}
+            check("Erklaerung nennt die Pins aus agent/requirements.txt",
+                  daten["pakete"] == erw, daten["pakete"])
+            check("Erklaerung nennt PY_VERSION", daten["python"] == bm2.PY_VERSION)
+            check("Signatur der Erklaerung wird angenommen",
+                  not abgelehnt(installpaket.pruefe_signatur, erk,
+                                zf.read(pfx + ".erklaerung.sig").decode(), pub))
+    check("ZIP unter MAX_ZIP_BYTES (50 MB)",
+          zips[0].stat().st_size < 50 * 1024 * 1024, zips[0].stat().st_size)
+check("Arbeitsordner agent-pakete ist danach weg", not (k / "agent-pakete").exists())
+
+k = repo_kopie("bau-alt")
+(k / "agent-pakete").mkdir()
+(k / "agent-pakete" / "co37-agent-0.0.1.msi").write_bytes(b"alt")
+code, aus = bau(k, ["9.9.9", "--kein-archiv"])
+check("Bau ohne --msi laeuft wie bisher", code == 0, aus[-300:])
+zips = list(k.glob("co37_v9_9_9.zip"))
+if zips:
+    with _zip.ZipFile(zips[0]) as zf:
+        check("ohne --msi kein agent-pakete im ZIP, auch bei Altbestand",
+              not any(n.startswith("agent-pakete") for n in zf.namelist()))
 
 # ----------------------------------------------------------------------
 print()
