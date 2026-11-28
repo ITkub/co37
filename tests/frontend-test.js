@@ -243,6 +243,9 @@ const EXPORTS = "\nreturn { loadAgentsTab, loadCmk, loadCmkForm, copy, fmtSize, 
   + "LAUFZEIT_VON_HAND, sammelAuftraege, "
   + "sammelMeldung: typeof sammelMeldung !== 'undefined' ? sammelMeldung : null, "
   + "scanAll, scanPatchAll, "
+  + "installHost: typeof installHost !== 'undefined' ? installHost : null, "
+  + "installAll: typeof installAll !== 'undefined' ? installAll : null, "
+  + "brauchtPaket: typeof brauchtPaket !== 'undefined' ? brauchtPaket : null, "
   + "setAgentVer: (v) => { AGENT_VER = v; }, setActive: (a) => { ACTIVE = a; } };";
 const wrapped = new Function(script + EXPORTS);
 let api;
@@ -2183,6 +2186,55 @@ global.setTimeout = origSetTimeout;
                             ["scanArea", api.scanArea], ["patchArea", api.patchArea]]) {
     check(`${name} gibt ohneToast409 mit`,
           typeof fn === "function" && String(fn).includes("ohneToast409: true"), name);
+  }
+
+  console.log("\n=== Installationsweg ===");
+  if (typeof api.brauchtPaket === "function" && typeof api.installAll === "function") {
+    const win = (extra) => Object.assign({ id: 900, hostname: "w", os_type: "windows",
+                                           approval_state: "approved" }, extra);
+    const knopf = (h, admin) => api.renderUnit(h, 0, admin).includes('data-act="install"');
+    check("Knopf bei Admin, Windows, abweichendem Paket",
+          knopf(win({ bundled_state: "abweichend" }), true));
+    check("Knopf bei Admin, Windows, unvollstaendiger Laufzeit",
+          knopf(win({ laufzeit_state: "unvollstaendig" }), true));
+    check("kein Knopf ohne Administratorrechte",
+          !knopf(win({ bundled_state: "abweichend" }), false));
+    check("kein Knopf bei stimmendem Stand", !knopf(win({ bundled_state: "gleich" }), true));
+    check("kein Knopf an Linux-Hosts",
+          !knopf(win({ os_type: "linux", bundled_state: "abweichend" }), true));
+    check("kein Knopf an nicht freigegebenen Hosts",
+          !knopf(win({ approval_state: "pending", bundled_state: "abweichend" }), true));
+    check("installHost legt install an und zeigt eine 409 als Text",
+          typeof api.installHost === "function"
+          && String(api.installHost).includes('job_type:"install"')
+          && !String(api.installHost).includes("ohneToast409"));
+    check("installAll ruft die Sammelaktion auf",
+          String(api.installAll).includes("/api/v1/install-rollout"));
+
+    // Leere Auswahl: Meldung, keine Anfrage.
+    const altFetch = global.fetch;
+    let anfragen = 0;
+    global.fetch = (...a) => { anfragen++; return altFetch(...a); };
+    const gemeldet = [];
+    api.setHosts([win({ os_type: "linux", bundled_state: "abweichend" })]);
+    await api.installAll((text, fehler) => gemeldet.push({ text, fehler }));
+    global.fetch = altFetch;
+    check("installAll ohne passende Hosts: Meldung, keine Anfrage",
+          anfragen === 0 && gemeldet.length === 1 && gemeldet[0].fehler
+          && !String(gemeldet[0].text).startsWith("msg."), { anfragen, gemeldet });
+    api.setHosts([]);
+    for (const sprache of ["de", "en"]) {
+      api.setzeSprache(sprache);
+      for (const k of ["act.install", "app.install_all", "ask.install", "ask.install_all",
+                       "msg.install_scheduled", "msg.install_rollout", "msg.install_none",
+                       "msg.sammel_leer"]) {
+        const text = api.t(k, { anzahl: 2, pilot: "p" });
+        check(`${k} (${sprache}) ist uebersetzt`, text && text !== k, text);
+      }
+    }
+    api.setzeSprache("de");
+  } else {
+    check("brauchtPaket() und installAll() sind exportiert", false);
   }
 
   console.log(`\nFehler: ${fails}`);
