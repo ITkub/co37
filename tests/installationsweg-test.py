@@ -300,6 +300,36 @@ pth = nutzlast / "python" / "python314._pth"
 check("._pth schaltet site-packages frei",
       pth.is_file() and "import site" in pth.read_text().splitlines())
 
+# Gemessen am 2026-11-28: das auf dem Baurechner gebaute MSI und die auf
+# dem Signierrechner nachgebaute Nutzlast unterschieden sich nur in
+# python314._pth - Path.write_text() schreibt unter Windows CRLF, unter
+# Linux LF. Die Datei muss auf beiden Plattformen dieselben Bytes haben,
+# also ohne Zeilenende-Uebersetzung geschrieben werden.
+_wt_alt = Path.write_text
+
+
+def _kein_text_fuer_pth(self, *a, **k):
+    if self.name.endswith("._pth"):
+        raise AssertionError("._pth per write_text geschrieben")
+    return _wt_alt(self, *a, **k)
+
+
+Path.write_text = _kein_text_fuer_pth
+bm.subprocess.run = ersatz_run
+fehler_text = ""
+try:
+    bm.nutzlast_bauen(TMP / "nutzlast-lf")
+except (Exception, SystemExit) as exc:  # noqa: BLE001
+    fehler_text = f"{type(exc).__name__}: {exc}"
+Path.write_text = _wt_alt
+bm.subprocess.run = _run_alt
+check("._pth wird ohne Zeilenende-Uebersetzung geschrieben", not fehler_text,
+      fehler_text[:120])
+pth_lf = TMP / "nutzlast-lf" / "python" / "python314._pth"
+check("._pth hat LF und kein CR",
+      pth_lf.is_file() and b"\r" not in pth_lf.read_bytes()
+      and pth_lf.read_bytes().endswith(b"\n"))
+
 
 class _Marke(Exception):
     pass

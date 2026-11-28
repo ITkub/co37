@@ -749,7 +749,11 @@ def nutzlast_bauen(work: Path) -> dict[str, str]:
         and ln.strip() != "Lib\\site-packages"
     ]
     lines += ["Lib\\site-packages", "import site"]
-    pth.write_text("\n".join(lines) + "\n")
+    # Als Bytes, nicht per write_text: das uebersetzt unter Windows "\n" in
+    # CRLF. Die Nutzlast muss auf Baurechner (Linux) und Signierrechner
+    # (Windows) dieselben Bytes haben, sonst meldet tools/msi-inhalt.py
+    # eine Abweichung - am 2026-11-28 genau an dieser Datei gemessen.
+    pth.write_bytes(("\n".join(lines) + "\n").encode("ascii"))
 
     # Gegenprobe: ohne diese beiden Zeilen ist das Paket wertlos
     check = pth.read_text().splitlines()
