@@ -4757,6 +4757,82 @@ def host_ist_online(host, now) -> bool:
     return (now - ensure_utc(host.last_seen)).total_seconds() <= AGENT_OFFLINE_AFTER
 
 
+# Erste Agent-Version, die den Auftrag install kennt. Die Reihenfolge auf
+# einem Host ist damit: erst selfupdate (bringt den Code), dann install.
+# Die Pruefreihe installationsweg verlangt, dass die Konstante zur
+# ausgelieferten agent.py passt.
+INSTALL_MIN_AGENT = "0.52.0"
+
+
+def install_ablehnung(host, who, session) -> Optional[tuple]:
+    """(HTTP-Code, Text) wenn ein install-Auftrag nicht angelegt wird."""
+    if not who.is_admin:
+        return 403, "Nur fuer Administratoren"
+    if getattr(host, "os_type", None) != OSType.windows:
+        return 422, "Der Installationsweg gibt es nur fuer Windows-Hosts."
+    if not host_ist_online(host, utcnow()):
+        return 409, "Host ist offline. Auftrag nicht angelegt."
+    ver = host.agent_version or ""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", ver) \
+            or update_manager.ist_neuer(INSTALL_MIN_AGENT, ver):
+        return 409, (f"Der Agent meldet {ver or 'keine Version'}; der "
+                     f"Installationsweg braucht mindestens {INSTALL_MIN_AGENT}. "
+                     f"Erst den Agenten aktualisieren.")
+    if signiertes_paket() is None:
+        return 409, ("Kein signiertes Windows-Paket im Release. Der "
+                     "Installationsweg braucht ein Release mit agent-pakete/.")
+    offen = session.exec(select(Job).where(
+        Job.host_id == host.id, Job.job_type == JobType.install,
+        Job.state.in_([JobState.pending, JobState.running]))).first()
+    if offen:
+        return 409, f"Fuer diesen Host laeuft schon ein install (Auftrag {offen.id})."
+    return None
+
+
+def _install_dateien(host) -> tuple:
+    """(Erklaerung, Signaturtext, MSI-Pfad) oder 404/403."""
+    require_approved(host)
+    if getattr(host, "os_type", None) != OSType.windows:
+        raise HTTPException(403, "Nur fuer Windows-Hosts")
+    daten = signiertes_paket()
+    if daten is None:
+        raise HTTPException(404, "Kein signiertes Windows-Paket im Release")
+    name = daten["datei"]
+    erk = PKG_DIR / (name + ".erklaerung")
+    sig = PKG_DIR / (name + ".erklaerung.sig")
+    msi = PKG_DIR / name
+    if msi.is_symlink() or not msi.is_file():
+        raise HTTPException(404, "Kein signiertes Windows-Paket im Release")
+    return erk, sig, msi
+
+
+@app.get("/api/v1/agent/install-package")
+def agent_install_package(x_agent_token: str = Header(...),
+                          session: Session = Depends(get_session)):
+    """
+    Erklaerung und Signatur zum signierten Windows-MSI (Installationsweg).
+
+    Getrennt vom MSI selbst: der Agent prueft zuerst die Signatur und
+    holt die 18 MB erst danach. Pruefen tut ausschliesslich der Agent -
+    der Server kann ihm kein Paket unterschieben, das der Herausgeber
+    nicht signiert hat.
+    """
+    erk, sig, _ = _install_dateien(host_by_token(x_agent_token, session))
+    try:
+        return {"erklaerung": erk.read_text(encoding="utf-8"),
+                "signatur": sig.read_text(encoding="ascii")}
+    except (OSError, UnicodeDecodeError):
+        raise HTTPException(404, "Kein signiertes Windows-Paket im Release")
+
+
+@app.get("/api/v1/agent/install-package/msi")
+def agent_install_package_msi(x_agent_token: str = Header(...),
+                              session: Session = Depends(get_session)):
+    _, _, msi = _install_dateien(host_by_token(x_agent_token, session))
+    return FileResponse(msi, media_type="application/octet-stream",
+                        filename=msi.name)
+
+
 @app.post("/api/v1/hosts/{host_id}/jobs", response_model=JobRead,
           dependencies=[Depends(require_login)])
 def create_job(
@@ -4808,6 +4884,17 @@ def create_job(
     # beides, deshalb hier nur fuer Administratoren.
     if payload.job_type == JobType.selfupdate and not who.is_admin:
         raise HTTPException(403, "Nur fuer Administratoren")
+
+    # Installationsweg: ein MSI, das SYSTEM ausfuehrt. Jede Ablehnung steht
+    # im Pruefprotokoll, nicht nur die Anlage - wer es versucht hat, soll
+    # nachlesbar sein.
+    if payload.job_type == JobType.install:
+        grund = install_ablehnung(host, who, session)
+        if grund:
+            audit(session, who.name, "job.install.abgelehnt",
+                  f"{host.hostname}: {grund[1]}", request)
+            session.commit()
+            raise HTTPException(grund[0], grund[1])
 
     # Sofort-Auftraege nur fuer Hosts, die gerade erreichbar sind.
     #
@@ -4950,6 +5037,12 @@ def create_job(
         params["grace_minutes"] = grace
     elif payload.job_type in (JobType.scan, JobType.patch):
         expires = (scheduled or utcnow()) + JOB_MAX_WAIT
+    elif payload.job_type == JobType.install:
+        # Angelegt wird nur fuer Hosts, die gerade melden; abgeholt wird
+        # beim naechsten Heartbeat. Eine Stunde genuegt - ein install, der
+        # Tage spaeter beim Wiederkommen anliefe, ist genau der Fall, den
+        # die Offline-Sperre ausschliesst.
+        expires = utcnow() + timedelta(hours=1)
 
     job = Job(
         host_id=host_id,

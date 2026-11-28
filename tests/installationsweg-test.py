@@ -789,8 +789,18 @@ os.environ["CO37_DB"] = f"sqlite:///{TMP / 'backend.db'}"
 os.environ["CO37_DATA"] = str(TMP / "daten")
 os.environ["CO37_SECRET_KEY"] = "test"
 (TMP / "daten").mkdir(exist_ok=True)
+# Teil 1 hat build_release.py aus Repo-Kopien geladen, und das haengt deren
+# backend/ vorne an sys.path. Ohne diese Zeile kaeme main aus einer Kopie.
+sys.path.insert(0, str(WURZEL / "backend"))
+for _n in ("main", "release_sig", "installpaket"):
+    sys.modules.pop(_n, None)
+import installpaket  # noqa: E402,F811
 import main  # noqa: E402
 import release_sig  # noqa: E402
+from datetime import timedelta  # noqa: E402
+check("main kommt aus dem echten Arbeitsstand",
+      Path(main.__file__).resolve() == (WURZEL / "backend" / "main.py").resolve(),
+      main.__file__)
 
 pkg_b = TMP / "pkg-backend"
 pkg_b.mkdir()
@@ -840,6 +850,140 @@ check("Erklaerung zu einer anderen Version zaehlt nicht",
 treffer = [f.name for f in pkg_b.glob("co37-agent*.msi") if f.is_file()]
 check("Erklaerung und Signatur werden nicht als MSI gezaehlt",
       treffer == [name_b], treffer)
+
+# ----------------------------------------------------------------------
+print("--- Teil 2: Auftragsart install ---")
+
+import models  # noqa: E402
+from crypto import hash_token  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+from sqlmodel import Session as _Session, SQLModel, select as _select  # noqa: E402
+
+SQLModel.metadata.create_all(main.engine)
+main.PKG_DIR = pkg_b
+check("JobType.install gibt es", getattr(models.JobType, "install", None) == "install")
+check("INSTALL_MIN_AGENT hat die Form x.y.z",
+      bool(re.fullmatch(r"\d+\.\d+\.\d+", getattr(main, "INSTALL_MIN_AGENT", ""))))
+# Vor dem Stempeln traegt agent.py noch das letzte Release; die Konstante
+# nennt dann genau die naechste Nebenversion. Danach muss sie <= sein -
+# bekommt das Release eine andere Nummer, wird diese Pruefung beim Stempeln
+# rot und erzwingt die Anpassung.
+_min = getattr(main, "INSTALL_MIN_AGENT", "")
+_teile = [int(x) for x in ver_b.split(".")] if re.fullmatch(r"\d+\.\d+\.\d+", ver_b) else []
+_naechste = f"{_teile[0]}.{_teile[1] + 1}.0" if _teile else ""
+check("INSTALL_MIN_AGENT passt zur ausgelieferten agent.py",
+      bool(_min) and (not main.update_manager.ist_neuer(_min, ver_b)
+                      or _min == _naechste), (_min, ver_b))
+from scheduling import JOB_MAX_RUNTIME  # noqa: E402
+check("install hat eine Hoechstlaufzeit von 30 Minuten",
+      JOB_MAX_RUNTIME.get(getattr(models.JobType, "install", None))
+      == timedelta(minutes=30))
+
+ADMIN = main.Principal("admin", models.Role.admin)
+NUTZER = main.Principal("nutzer", models.Role.user)
+_zaehler = {"n": 0}
+
+
+def host_neu(os_type="windows", online=True, version=None):
+    _zaehler["n"] += 1
+    tok = f"tok-iw-{_zaehler['n']}"
+    with _Session(main.engine) as s:
+        h = models.Host(
+            hostname=f"IW-{_zaehler['n']}", os_type=getattr(models.OSType, os_type),
+            approval_state=models.ApprovalState.approved,
+            agent_token_hash=hash_token(tok),
+            agent_version=version or getattr(main, "INSTALL_MIN_AGENT", "0.52.0"),
+            last_seen=(main.utcnow() if online
+                       else main.utcnow() - timedelta(hours=3)))
+        s.add(h)
+        s.commit()
+        s.refresh(h)
+        return h.id, tok
+
+
+def anlegen(hid, wer=ADMIN):
+    with _Session(main.engine) as s:
+        try:
+            job = main.create_job(hid, main.JobCreate(job_type="install"),
+                                  None, wer, s)
+            return 200, job.id
+        except HTTPException as exc:
+            return exc.status_code, exc.detail
+
+
+def protokoll(fragment):
+    with _Session(main.engine) as s:
+        return [e for e in s.exec(_select(models.AuditEntry)).all()
+                if fragment in (e.action or "") + " " + (e.detail or "")]
+
+
+hid, tok = host_neu()
+code, wert = anlegen(hid)
+check("Administrator legt install fuer passenden Windows-Host an", code == 200,
+      (code, wert))
+check("... im Pruefprotokoll", bool(protokoll("job.install")))
+code2, wert2 = anlegen(hid)
+check("zweiter install bei offenem Auftrag wird nicht angelegt", code2 == 409,
+      (code2, wert2))
+
+FAELLE_C1 = [
+    ("Nicht-Administrator", dict(), NUTZER, 403),
+    ("Host offline", dict(online=False), ADMIN, 409),
+    ("Linux-Host", dict(os_type="linux"), ADMIN, 422),
+    ("Agent zu alt", dict(version="0.51.7"), ADMIN, 409),
+]
+for name, kw, wer, soll in FAELLE_C1:
+    h, _ = host_neu(**kw)
+    code, wert = anlegen(h, wer)
+    check(f"abgelehnt: {name} ({soll})", code == soll, (code, wert))
+    with _Session(main.engine) as s:
+        hname = s.get(models.Host, h).hostname
+    check(f"... Ablehnung im Pruefprotokoll: {name}",
+          bool(protokoll(hname)), hname)
+
+main.PKG_DIR = leer
+h, _ = host_neu()
+code, wert = anlegen(h)
+check("ohne signiertes Paket: 409 mit Text",
+      code == 409 and "Paket" in str(wert), (code, wert))
+main.PKG_DIR = pkg_b
+
+# Die Agent-Routen
+with _Session(main.engine) as s:
+    def abruf(token, msi=False):
+        fn = main.agent_install_package_msi if msi else main.agent_install_package
+        try:
+            return 200, fn(x_agent_token=token, session=s)
+        except HTTPException as exc:
+            return exc.status_code, exc.detail
+
+    code, antwort = abruf("")
+    check("install-package ohne Token: 401", code == 401, code)
+    code, antwort = abruf(tok)
+    check("install-package liefert Erklaerung und Signatur",
+          code == 200 and antwort.get("erklaerung", "").encode() == erk_b
+          and antwort.get("signatur", "").startswith("v1 ed25519 "), (code, antwort))
+    code, antwort = abruf(tok, msi=True)
+    pfad = getattr(antwort, "path", None)
+    check("install-package/msi liefert die Datei",
+          code == 200 and pfad and Path(pfad).read_bytes() == b"MSI", (code, antwort))
+    lh, ltok = host_neu(os_type="linux")
+    code, _ = abruf(ltok)
+    check("install-package fuer Linux-Host: 403", code == 403, code)
+    with _Session(main.engine) as s2:
+        hh = s2.get(models.Host, lh)
+        hh.os_type = models.OSType.windows
+        hh.approval_state = models.ApprovalState.pending
+        s2.commit()
+    code, _ = abruf(ltok)
+    check("install-package fuer nicht freigegebenen Host: 403", code == 403, code)
+    main.PKG_DIR = leer
+    code, antwort = abruf(tok)
+    check("install-package ohne Paket: 404 mit Text",
+          code == 404 and "Paket" in str(antwort), (code, antwort))
+    code, antwort = abruf(tok, msi=True)
+    check("install-package/msi ohne Paket: 404", code == 404, code)
+    main.PKG_DIR = pkg_b
 
 # ----------------------------------------------------------------------
 print()

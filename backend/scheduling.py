@@ -67,6 +67,12 @@ JOB_MAX_RUNTIME = {
     JobType.patch: timedelta(hours=4),
     JobType.reboot: timedelta(hours=1),
     JobType.selfupdate: timedelta(minutes=30),
+    # Bis der NEUE Agent nach msiexec seinen Stand meldet. Das Paket misst
+    # rund 18 MB, msiexec braucht auf dem Testhost unter einer Minute, und
+    # der Agent kommt ueber die Wiederholung der Aufgabe spaetestens nach
+    # fuenf Minuten zurueck. 30 Minuten lassen Platz fuer langsame Hosts,
+    # ohne einen haengenden Auftrag einen halben Tag stehen zu lassen.
+    JobType.install: timedelta(minutes=30),
 }
 
 # Wie lange ein laufender Auftrag schweigen darf, waehrend sein Host sich
