@@ -1398,12 +1398,20 @@ def reboot_reasons() -> list[str]:
             return []
         # Gezielt die Marke suchen statt die letzte Zeile zu nehmen:
         # run() haengt stderr an stdout, eine Warnung koennte hinten stehen.
+        gruende = []
         for line in reversed(out.splitlines()):
             line = line.strip()
             if line.startswith("REASONS="):
                 raw = line.split("=", 1)[1].strip()
-                return [r for r in raw.split(",") if r]
-        return []
+                gruende = [r for r in raw.split(",") if r]
+                break
+        # Ein install mit 3010: die Dateien werden erst beim Neustart
+        # ersetzt. Das steht sonst nur in PendingFileRenameOperations, und
+        # das gilt bewusst als schwach.
+        grund = install_neustart_grund()
+        if grund:
+            gruende.append(grund)
+        return gruende
 
     # Debian / Ubuntu
     if Path("/var/run/reboot-required").exists():
@@ -2503,6 +2511,40 @@ def handle_job(job: dict):
             return
 
         # ------------------------------------------------------------------
+        if job_type == "install":
+            if not IS_WINDOWS:
+                report("failed", error="Den Installationsweg gibt es nur fuer Windows.")
+                return
+            sink.write("Hole das signierte Paket vom Server...", progress="Lade Paket")
+            try:
+                daten, msi = install_holen()
+                art = install_art(daten, installierte_paketversion(),
+                                  bundled_stand(), laufzeit_pruefen())
+            except (ValueError, OSError, requests.RequestException) as exc:
+                sink.write(f"Abgelehnt: {exc}")
+                report("failed", error=str(exc))
+                return
+            if art == "aktuell":
+                sink.write("Der Stand stimmt schon - nichts zu tun.")
+                report("done", result={"message": "bereits aktuell",
+                                       "version": daten["version"]})
+                return
+            sink.write(f"{art} auf {daten['version']} wird gestartet.",
+                       progress="Installiert")
+            report("running", result={"art": art, "version": daten["version"]})
+            try:
+                installation_starten(job_id, art, msi, daten)
+            except (ValueError, OSError) as exc:
+                sink.write(f"Abgebrochen: {exc}")
+                report("failed", error=str(exc))
+                return
+            # Sofort beenden: msiexec tauscht gleich die Laufzeit, die
+            # dieser Prozess geladen hat. Den Auftrag schliesst der naechste
+            # Agent ab (installation_abschliessen beim Start).
+            log("Installation gestartet - der Agent beendet sich.")
+            sys.exit(0)
+
+        # ------------------------------------------------------------------
         sink.write(f"Unbekannter Auftragstyp: {job_type}")
         report("failed", error=f"Unbekannter Auftragstyp: {job_type}")
 
@@ -3052,6 +3094,261 @@ def install_art(erklaerung: dict, installiert: Optional[str],
               and isinstance(laufzeit, dict) and laufzeit.get("zustand") == "ok")
     return "aktuell" if stimmt else "reparatur"
 
+
+# Ablage auf dem Host. Unter C:\Program Files\CO37 und nicht unter
+# ProgramData: dort darf jeder lokale Benutzer Unterordner anlegen und
+# bleibt deren Besitzer (F-06/F-46) - er koennte das MSI zwischen Pruefung
+# und Start austauschen. Gemessen am 2026-11-28 (M2): ein von SYSTEM
+# angelegter Ordner hier gehoert den Administratoren, schreiben duerfen
+# nur TrustedInstaller, SYSTEM und Administratoren.
+INSTALL_ORDNER = r"C:\Program Files\CO37\installation"
+AUFGABE_INSTALL = "CO37Installation"
+_MSIEXEC = r"C:\Windows\System32\msiexec.exe"
+_SID_DARF_SCHREIBEN = {
+    "S-1-5-18",                                                        # SYSTEM
+    "S-1-5-32-544",                                                    # Administratoren
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # TrustedInstaller
+}
+_SID_ERSTELLER = "S-1-3-0"   # ERSTELLER-BESITZER: wirkt als SYSTEM, das anlegt
+# Schreibende Rechte, auch die generischen (GENERIC_WRITE, GENERIC_ALL).
+_SCHREIBBITS = (0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000
+                | 0x40000000 | 0x10000000)
+
+
+def msiexec_befehl(art: str, version: str) -> str:
+    """
+    Die feste Befehlszeile fuer die einmalige Aufgabe. Nichts darin kommt
+    aus Server- oder Auftragsdaten; die Version ist geprueft (x.y.z) und
+    bildet nur den Dateinamen, weil Windows Installer im Wartungsmodus die
+    Quelle unter dem urspruenglichen Paketnamen sucht (M3, Fehler 1316).
+
+    Reparatur ueber /i mit REINSTALL=ALL, NIE ueber /fa: bei /f uebernimmt
+    msiexec keine Eigenschaften, REBOOT=ReallySuppress kommt nicht an, und
+    der Host startet neu - am 2026-11-28 auf dem Testhost passiert.
+    """
+    if not _IW_VERSION.fullmatch(version or ""):
+        raise ValueError("Version hat nicht die Form x.y.z")
+    paket = rf'"{INSTALL_ORDNER}\co37-agent-{version}.msi"'
+    protokoll = rf'/L*v "{INSTALL_ORDNER}\msiexec.log"'
+    if art == "upgrade":
+        return f'"{_MSIEXEC}" /i {paket} /qn REBOOT=ReallySuppress {protokoll}'
+    if art == "reparatur":
+        return (f'"{_MSIEXEC}" /i {paket} REINSTALL=ALL REINSTALLMODE=a '
+                f'/qn REBOOT=ReallySuppress {protokoll}')
+    raise ValueError(f"Unbekannte Art: {art}")
+
+
+def acl_auswerten(daten) -> tuple[bool, str]:
+    """Besitzer und Zugriffsregeln (SIDs) eines Ordners bewerten."""
+    try:
+        besitzer = daten["o"]
+        regeln = list(daten["r"])
+    except (KeyError, TypeError):
+        return False, "Rechte des Zielordners nicht lesbar"
+    if besitzer not in _SID_DARF_SCHREIBEN:
+        return False, f"Zielordner gehoert {besitzer}"
+    for regel in regeln:
+        try:
+            sid, art, recht = regel["s"], int(regel["t"]), int(regel["f"])
+        except (KeyError, TypeError, ValueError):
+            return False, "Zugriffsregel nicht lesbar"
+        if art != 0:
+            continue            # Verweigern-Eintraege engen nur ein
+        if sid in _SID_DARF_SCHREIBEN or sid == _SID_ERSTELLER:
+            continue
+        if (recht & 0xFFFFFFFF) & _SCHREIBBITS:
+            return False, f"{sid} darf in den Zielordner schreiben"
+    return True, ""
+
+
+def ziel_sicher(pfad: Path) -> tuple[bool, str]:
+    """
+    Darf das MSI hier liegen? Keine Verknuepfung, Besitzer SYSTEM,
+    Administratoren oder TrustedInstaller, und niemand sonst mit
+    Schreibrecht. Gelesen ueber SIDs, nicht Namen - die sind lokalisiert.
+    """
+    pfad = Path(pfad)
+    if pfad.is_symlink() or getattr(os.path, "isjunction", lambda _p: False)(str(pfad)):
+        return False, "Zielordner ist eine Verknuepfung"
+    if not pfad.is_dir():
+        return False, "Zielordner fehlt"
+    literal = str(pfad).replace("'", "''")
+    skript = (f"$a = Get-Acl -LiteralPath '{literal}'\n"
+              "$sid = [System.Security.Principal.SecurityIdentifier]\n"
+              "$r = @($a.GetAccessRules($true, $true, $sid) | ForEach-Object "
+              "{ @{ s = $_.IdentityReference.Value; t = [int]$_.AccessControlType; "
+              "f = [int]$_.FileSystemRights } })\n"
+              "@{ o = $a.GetOwner($sid).Value; r = $r } | ConvertTo-Json -Compress -Depth 4\n")
+    code, out = powershell(skript, timeout=60)
+    zeile = next((z for z in reversed(out.splitlines()) if z.strip().startswith("{")), "")
+    if code != 0 or not zeile:
+        return False, "Rechte des Zielordners nicht lesbar"
+    try:
+        return acl_auswerten(json.loads(zeile))
+    except ValueError:
+        return False, "Rechte des Zielordners nicht lesbar"
+
+
+def _schreibe_ersetzend(ziel: Path, daten: bytes):
+    tmp = ziel.with_name(ziel.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    with open(tmp, "xb") as fh:
+        fh.write(daten)
+    os.replace(tmp, ziel)
+
+
+def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
+                         ziel: Optional[Path] = None) -> None:
+    """
+    Legt das gepruefte MSI ab, schreibt die Markierung und startet die
+    einmalige SYSTEM-Aufgabe. Danach muss sich der Agent SOFORT beenden:
+    der Restart Manager kann ihn als SYSTEM nicht beenden (M3, Fehler
+    351), und seine Dateien waeren sonst bis zum Neustart in Benutzung.
+    Wirft ValueError, ohne etwas zurueckzulassen, wenn ein Schritt scheitert.
+    """
+    version = erklaerung["version"]
+    befehl = msiexec_befehl(art, version)
+    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    if not ziel.is_symlink():
+        ziel.mkdir(exist_ok=True)
+    ok, grund = ziel_sicher(ziel)
+    if not ok:
+        raise ValueError(grund)
+    name = f"co37-agent-{version}.msi"
+    for alt in ziel.glob("co37-agent-*.msi"):
+        if alt.name != name:
+            alt.unlink()
+    _schreibe_ersetzend(ziel / name, msi)
+    _schreibe_ersetzend(ziel / "auftrag.json", json.dumps({
+        "job_id": int(job_id), "art": art, "version": version,
+        "python": erklaerung["python"], "pakete": erklaerung["pakete"],
+        "angelegt": time.time()}).encode("utf-8"))
+    (ziel / "msiexec.log").unlink(missing_ok=True)
+    schtasks = _sys32("schtasks.exe")
+    code, out = run([schtasks, "/Create", "/TN", AUFGABE_INSTALL, "/SC", "ONCE",
+                     "/ST", "00:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
+                     "/TR", befehl], timeout=60)
+    if code != 0:
+        _install_aufraeumen(ziel)
+        raise ValueError(f"Aufgabe nicht angelegt: {out.strip()[-200:]}")
+    code, out = run([schtasks, "/Run", "/TN", AUFGABE_INSTALL], timeout=60)
+    if code != 0:
+        _install_aufraeumen(ziel)
+        raise ValueError(f"Aufgabe nicht gestartet: {out.strip()[-200:]}")
+
+
+def _install_aufraeumen(ziel: Path):
+    run([_sys32("schtasks.exe"), "/Delete", "/TN", AUFGABE_INSTALL, "/F"], timeout=60)
+    for pfad in list(ziel.glob("co37-agent-*.msi")) + [ziel / "auftrag.json"]:
+        try:
+            pfad.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def aufgabe_zustand() -> tuple[str, Optional[int]]:
+    """(Zustand, LastTaskResult) der einmaligen Aufgabe; ("fehlt", None)."""
+    skript = (f"$t = Get-ScheduledTask -TaskName '{AUFGABE_INSTALL}' -ErrorAction SilentlyContinue\n"
+              "if (-not $t) { '{\"z\":\"fehlt\"}' } else {\n"
+              f"  $i = Get-ScheduledTaskInfo -TaskName '{AUFGABE_INSTALL}'\n"
+              "  @{ z = [string]$t.State; e = [long]$i.LastTaskResult } | ConvertTo-Json -Compress }\n")
+    code, out = powershell(skript, timeout=60)
+    zeile = next((z for z in reversed(out.splitlines()) if z.strip().startswith("{")), "")
+    try:
+        daten = json.loads(zeile)
+        return str(daten.get("z", "fehlt")), (int(daten["e"]) if "e" in daten else None)
+    except (ValueError, TypeError):
+        return "fehlt", None
+
+
+def _protokoll_ende(pfad: Path, zeichen: int = 1500) -> str:
+    try:
+        roh = pfad.read_bytes()
+    except OSError:
+        return ""
+    text = roh.decode("utf-16", "replace") if roh[:2] in (b"\xff\xfe", b"\xfe\xff") \
+        else roh.decode("utf-8", "replace")
+    return text[-zeichen:]
+
+
+def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
+    """
+    Beim Start: gibt es eine Markierung, wird der Auftrag abgeschlossen -
+    vom NEUEN Agenten nach msiexec, oder vom alten, wenn er im
+    Fuenfminutentakt zurueckkommt, weil msiexec gescheitert ist.
+
+    Ergebnis aus LastTaskResult der Aufgabe (M3):
+      0     Stand gegen die Markierung pruefen, done oder failed;
+      3010  done, "Neustart ausstehend": Dateien in Benutzung werden erst
+            beim Neustart ersetzt, eine Pruefung jetzt waere falsch
+            negativ. Bis dahin meldet der Host einen starken Neustartgrund;
+      sonst failed mit dem Wert und dem Ende des msiexec-Protokolls.
+    Laeuft die Aufgabe noch, geschieht nichts (Pruefung beim naechsten Start).
+    """
+    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    marke = ziel / "auftrag.json"
+    if marke.is_symlink() or not marke.is_file():
+        return None
+    zustand, ergebnis = aufgabe_zustand()
+    if zustand == "Running":
+        return None
+    try:
+        auftrag = json.loads(marke.read_text(encoding="utf-8"))
+        job_id = int(auftrag["job_id"])
+    except (ValueError, KeyError, TypeError, OSError):
+        log("Markierung einer Installation unlesbar - verworfen.", err=True)
+        _install_aufraeumen(ziel)
+        return None
+    ende = _protokoll_ende(ziel / "msiexec.log")
+    status, fehler, ergebnis_daten, neustart = "failed", None, {}, False
+    if zustand == "fehlt":
+        fehler = "Die Aufgabe CO37Installation fehlt."
+    elif ergebnis == 3010:
+        status, neustart = "done", True
+        ergebnis_daten = {"art": auftrag.get("art"), "version": auftrag.get("version"),
+                          "hinweis": "Neustart ausstehend"}
+        _schreibe_ersetzend(ziel / "neustart-ausstehend.json",
+                            json.dumps({"boot": boot_time()}).encode("utf-8"))
+    elif ergebnis == 0:
+        stand = bundled_stand() or {}
+        laufzeit = laufzeit_pruefen() or {}
+        if (stand.get("python") == auftrag.get("python")
+                and stand.get("packages") == auftrag.get("pakete")
+                and laufzeit.get("zustand") == "ok"):
+            status = "done"
+            ergebnis_daten = {"art": auftrag.get("art"), "version": auftrag.get("version")}
+        else:
+            fehler = (f"Stand nach der Installation weicht ab (Python "
+                      f"{stand.get('python')}, Laufzeit {laufzeit.get('zustand')}). "
+                      f"Ende des Protokolls:\n{ende}")
+    else:
+        fehler = f"msiexec endete mit {ergebnis}. Ende des Protokolls:\n{ende}"
+    _install_aufraeumen(ziel)
+    return {"job_id": job_id, "report_id": uuid.uuid4().hex, "state": status,
+            "log": "", "error": fehler, "result": ergebnis_daten,
+            "reboot_required": neustart}
+
+
+def install_neustart_grund(ziel: Optional[Path] = None) -> Optional[str]:
+    """
+    "co37_install", solange ein install mit 3010 auf den Neustart wartet.
+    Die Marke traegt den Systemstart, bei dem sie entstand; nach einem
+    Neustart wird sie entfernt. Unbekannte Startzeit (0.0) laesst sie stehen.
+    """
+    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    marke = ziel / "neustart-ausstehend.json"
+    if marke.is_symlink() or not marke.is_file():
+        return None
+    try:
+        damals = float(json.loads(marke.read_text(encoding="utf-8"))["boot"])
+    except (ValueError, KeyError, TypeError, OSError):
+        damals = 0.0
+    jetzt = boot_time()
+    if jetzt and damals and abs(jetzt - damals) > 120:
+        marke.unlink(missing_ok=True)
+        return None
+    return "co37_install"
+
 def self_update() -> tuple[bool, str, bool]:
     """
     Holt den aktuellen Agent-Code und ersetzt die eigene Datei.
@@ -3188,6 +3485,16 @@ def main():
             break
         log("Neuer Versuch in 60 Sekunden", err=True)
         time.sleep(60)
+
+    # Eine Installation, die vor diesem Start lief, abschliessen - vor dem
+    # ersten Heartbeat, damit der gemeldete Stand und der Auftrag passen.
+    if IS_WINDOWS:
+        try:
+            bericht = installation_abschliessen()
+            if bericht:
+                bericht_abliefern(bericht)
+        except Exception as exc:  # noqa: BLE001
+            log(f"Abschluss einer Installation fehlgeschlagen: {exc}", err=True)
 
     announced = False
     version_notice_shown = False

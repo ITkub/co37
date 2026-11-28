@@ -1302,6 +1302,227 @@ check("Reparaturhinweis im Agenten empfiehlt kein /fa mehr",
       .split("def stand_melden", 1)[1].split("\ndef ", 1)[0])
 
 # ----------------------------------------------------------------------
+print("--- Teil 3: Agent, Ablage, Aufgabe, Abschluss ---")
+
+ORDNER_W = r"C:\Program Files\CO37\installation"
+UP = (r'"C:\Windows\System32\msiexec.exe" /i '
+      rf'"{ORDNER_W}\co37-agent-0.52.0.msi" /qn REBOOT=ReallySuppress '
+      rf'/L*v "{ORDNER_W}\msiexec.log"')
+REP = (r'"C:\Windows\System32\msiexec.exe" /i '
+       rf'"{ORDNER_W}\co37-agent-0.52.0.msi" REINSTALL=ALL REINSTALLMODE=a '
+       rf'/qn REBOOT=ReallySuppress /L*v "{ORDNER_W}\msiexec.log"')
+check("Upgrade-Zeile ist exakt die feste Zeile",
+      ag.msiexec_befehl("upgrade", "0.52.0") == UP, ag.msiexec_befehl("upgrade", "0.52.0"))
+check("Reparatur-Zeile ist exakt die feste Zeile",
+      ag.msiexec_befehl("reparatur", "0.52.0") == REP)
+for z in (UP, REP):
+    check("Zeile unter 261 Zeichen, ohne /f und ohne CO37SERVER",
+          len(z) < 261 and " /f" not in z and "CO37SERVER" not in z, len(z))
+check("andere Art wird abgelehnt", bool(abgelehnt(ag.msiexec_befehl, "aktuell", "0.52.0")))
+check("Version ausserhalb x.y.z wird abgelehnt",
+      bool(abgelehnt(ag.msiexec_befehl, "upgrade", '0.52.0" & calc & "')))
+
+# Rechte des Zielordners, Form wie in M2 gemessen (SIDs statt Namen)
+SID_SYS, SID_ADM = "S-1-5-18", "S-1-5-32-544"
+SID_TI = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+SID_USR, SID_CO = "S-1-5-32-545", "S-1-3-0"
+F, RX, GRGE = 2032127, 1179817, -1610612736
+M2_ACL = {"o": SID_ADM, "r": [
+    {"s": SID_TI, "t": 0, "f": F}, {"s": SID_SYS, "t": 0, "f": F},
+    {"s": SID_ADM, "t": 0, "f": F}, {"s": SID_USR, "t": 0, "f": RX},
+    {"s": SID_USR, "t": 0, "f": GRGE}, {"s": SID_CO, "t": 0, "f": 268435456},
+    {"s": "S-1-15-2-1", "t": 0, "f": RX}, {"s": "S-1-15-2-2", "t": 0, "f": RX}]}
+check("Rechte wie in M2 gemessen: angenommen", ag.acl_auswerten(M2_ACL)[0],
+      ag.acl_auswerten(M2_ACL))
+import copy  # noqa: E402
+fremd_besitzer = copy.deepcopy(M2_ACL)
+fremd_besitzer["o"] = "S-1-5-21-1-2-3-1001"
+check("fremder Besitzer: abgelehnt", not ag.acl_auswerten(fremd_besitzer)[0])
+for name, recht in (("W", 2), ("M", 1245631), ("F", F), ("GENERIC_WRITE", 1073741824),
+                    ("GENERIC_ALL", 268435456)):
+    acl = copy.deepcopy(M2_ACL)
+    acl["r"].append({"s": SID_USR, "t": 0, "f": recht})
+    check(f"Benutzer mit Schreibrecht {name}: abgelehnt",
+          not ag.acl_auswerten(acl)[0])
+acl = copy.deepcopy(M2_ACL)
+acl["r"].append({"s": SID_USR, "t": 1, "f": F})
+check("Verweigern-Eintrag fuer Benutzer stoert nicht", ag.acl_auswerten(acl)[0])
+check("unlesbare Rechte: abgelehnt", not ag.acl_auswerten({"o": "x"})[0])
+
+
+def ps_ersatz(modul, daten):
+    aufrufe = []
+
+    def powershell(script, timeout=3600):
+        aufrufe.append(script)
+        return 0, "Vorspann\n" + _json.dumps(daten)
+
+    modul.powershell = powershell
+    return aufrufe
+
+
+ziel_ag = TMP / "installation"
+ziel_ag.mkdir()
+ps_ersatz(ag, M2_ACL)
+check("ziel_sicher mit gemessenen Rechten: ja", ag.ziel_sicher(ziel_ag)[0],
+      ag.ziel_sicher(ziel_ag))
+link_ziel = TMP / "installation-link"
+link_ziel.symlink_to(ziel_ag)
+check("ziel_sicher: Verknuepfung abgelehnt", not ag.ziel_sicher(link_ziel)[0])
+ps_ersatz(ag, fremd_besitzer)
+check("ziel_sicher: fremder Besitzer abgelehnt", not ag.ziel_sicher(ziel_ag)[0])
+
+# installation_starten
+befehle = []
+
+
+class _Lauf:
+    def __init__(self):
+        self.liste = []
+
+    def __call__(self, cmd, timeout=3600, env=None):
+        self.liste.append(list(cmd))
+        return 0, "ERFOLGREICH"
+
+
+lauf = _Lauf()
+ag.run = lauf
+ps_ersatz(ag, M2_ACL)
+ERK_STAND = ag.lies_erklaerung_agent(erk_ag)
+ag.installation_starten(4711, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
+msi_datei = ziel_ag / "co37-agent-0.52.0.msi"
+check("MSI liegt unter dem Originalnamen", msi_datei.read_bytes() == MSI_AG)
+check("keine .tmp liegt herum", not list(ziel_ag.glob("*.tmp")))
+marke = _json.loads((ziel_ag / "auftrag.json").read_text())
+check("Markierung nennt Auftrag und erwarteten Stand",
+      marke.get("job_id") == 4711 and marke.get("version") == "0.52.0"
+      and marke.get("python") == "3.14.10"
+      and marke.get("pakete") == {"certifi": "2026.10.23"}, marke)
+anlegen_cmd = next((c for c in lauf.liste if "/Create" in c), [])
+check("schtasks /Create mit der festen Zeile",
+      anlegen_cmd and anlegen_cmd[anlegen_cmd.index("/TR") + 1] == UP
+      and anlegen_cmd[anlegen_cmd.index("/TN") + 1] == "CO37Installation"
+      and anlegen_cmd[anlegen_cmd.index("/RU") + 1] == "SYSTEM"
+      and "/SD" not in anlegen_cmd, anlegen_cmd)
+check("danach schtasks /Run",
+      any("/Run" in c for c in lauf.liste[lauf.liste.index(anlegen_cmd) + 1:]))
+erk_andere = installpaket.schreibe_erklaerung(
+    "co37-agent-0.52.0.msi", "0.52.0", "ef" * 32, "3.14.10", {"idna": "1.0"})
+lauf2 = _Lauf()
+ag.run = lauf2
+ag.installation_starten(9999, "upgrade", MSI_AG, ag.lies_erklaerung_agent(erk_andere),
+                        ziel_ag)
+check("Befehlszeile haengt nicht an Auftrag oder Erklaerung",
+      next(c for c in lauf2.liste if "/Create" in c)[-1] == anlegen_cmd[-1]
+      or next(c for c in lauf2.liste if "/Create" in c) == anlegen_cmd)
+
+ziel_boese = TMP / "installation-boese"
+ziel_boese.mkdir()
+ps_ersatz(ag, fremd_besitzer)
+lauf3 = _Lauf()
+ag.run = lauf3
+grund = abgelehnt(ag.installation_starten, 1, "upgrade", MSI_AG, ERK_STAND, ziel_boese)
+check("unsicherer Zielordner: abgelehnt", bool(grund), grund)
+check("... nichts geschrieben, keine Aufgabe",
+      not any(ziel_boese.iterdir()) and not lauf3.liste)
+ps_ersatz(ag, M2_ACL)
+
+
+# installation_abschliessen
+def aufgabe(modul, zustand, ergebnis):
+    def aufgabe_zustand():
+        return zustand, ergebnis
+    modul.aufgabe_zustand = aufgabe_zustand
+
+
+def neu_starten(art="upgrade"):
+    shutil.rmtree(ziel_ag)
+    ziel_ag.mkdir()
+    ag.run = _Lauf()
+    ag.installation_starten(4711, art, MSI_AG, ERK_STAND, ziel_ag)
+    (ziel_ag / "msiexec.log").write_text("Zeile 1\nProdukt: CO-37 Agent -- fertig\n")
+
+
+ag.bundled_stand = lambda *a, **k: {"python": "3.14.10",
+                                    "packages": {"certifi": "2026.10.23"}}
+ag.laufzeit_pruefen = lambda *a, **k: {"zustand": "ok"}
+
+neu_starten()
+aufgabe(ag, "Running", 267009)
+check("Aufgabe laeuft noch: kein Bericht", ag.installation_abschliessen(ziel_ag) is None)
+check("... nichts entfernt", (ziel_ag / "auftrag.json").exists()
+      and (ziel_ag / "co37-agent-0.52.0.msi").exists())
+
+aufgabe(ag, "Ready", 0)
+lauf4 = _Lauf()
+ag.run = lauf4
+b = ag.installation_abschliessen(ziel_ag) or {}
+check("Stand passt: Bericht done", b.get("state") == "done" and b.get("job_id") == 4711, b)
+check("... Aufgabe, MSI und Markierung entfernt, Protokoll bleibt",
+      any("/Delete" in c for c in lauf4.liste)
+      and not (ziel_ag / "auftrag.json").exists()
+      and not (ziel_ag / "co37-agent-0.52.0.msi").exists()
+      and (ziel_ag / "msiexec.log").exists(), lauf4.liste)
+check("danach nichts mehr zu tun", ag.installation_abschliessen(ziel_ag) is None)
+
+neu_starten()
+aufgabe(ag, "Ready", 0)
+ag.bundled_stand = lambda *a, **k: {"python": "3.14.9", "packages": {"certifi": "1"}}
+b = ag.installation_abschliessen(ziel_ag) or {}
+check("Stand passt nicht: failed mit Protokollende",
+      b.get("state") == "failed" and "fertig" in (b.get("error") or ""), b)
+ag.bundled_stand = lambda *a, **k: {"python": "3.14.10",
+                                    "packages": {"certifi": "2026.10.23"}}
+
+neu_starten()
+aufgabe(ag, "Ready", 3010)
+ag.bundled_stand = lambda *a, **k: {"python": "3.14.9", "packages": {}}
+b = ag.installation_abschliessen(ziel_ag) or {}
+check("3010: done mit Neustart ausstehend, ohne Standvergleich",
+      b.get("state") == "done" and b.get("reboot_required") is True
+      and "Neustart" in str(b.get("result")), b)
+check("... und eine Neustartmarke fuer die Neustartgruende",
+      (ziel_ag / "neustart-ausstehend.json").exists())
+ag.bundled_stand = lambda *a, **k: {"python": "3.14.10",
+                                    "packages": {"certifi": "2026.10.23"}}
+
+for code_msi in (1603, 1641, 267011):
+    neu_starten()
+    aufgabe(ag, "Ready", code_msi)
+    b = ag.installation_abschliessen(ziel_ag) or {}
+    check(f"Ergebnis {code_msi}: failed mit dem Wert",
+          b.get("state") == "failed" and str(code_msi) in (b.get("error") or ""), b)
+
+neu_starten()
+(ziel_ag / "auftrag.json").write_text("{kaputt")
+aufgabe(ag, "Ready", 0)
+b = ag.installation_abschliessen(ziel_ag)
+check("kaputte Markierung: kein Absturz, Markierung entfernt",
+      not (ziel_ag / "auftrag.json").exists(), b)
+
+# Neustartgrund aus der Marke
+(ziel_ag / "neustart-ausstehend.json").write_text(_json.dumps({"boot": 1000.0}))
+ag.boot_time = lambda: 1000.0
+check("Marke vom selben Systemstart: starker Grund co37_install",
+      ag.install_neustart_grund(ziel_ag) == "co37_install"
+      and "co37_install" not in ag.WEAK_REBOOT_REASONS)
+ag.boot_time = lambda: 2000.0
+check("nach einem Neustart: kein Grund, Marke entfernt",
+      ag.install_neustart_grund(ziel_ag) is None
+      and not (ziel_ag / "neustart-ausstehend.json").exists())
+
+quelle_a = (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8")
+_hj = quelle_a[quelle_a.find("def handle_job"):]
+_hj = _hj[:_hj.find("\ndef ", 10)]
+check("handle_job kennt install", 'job_type == "install"' in _hj)
+_mn = quelle_a[quelle_a.find("\ndef main():"):]
+check("main() schliesst eine Installation vor dem ersten Heartbeat ab",
+      0 < _mn.find("installation_abschliessen()") < _mn.find("while True"))
+_rr = quelle_a[quelle_a.find("def reboot_reasons"):]
+check("reboot_reasons() nimmt install_neustart_grund() auf",
+      "install_neustart_grund(" in _rr[:_rr.find("\ndef ", 10)])
+
+# ----------------------------------------------------------------------
 print()
 print("Alle Pruefungen bestanden." if not fails
       else f"{fails} Pruefung(en) fehlgeschlagen.")
