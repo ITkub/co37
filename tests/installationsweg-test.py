@@ -1133,6 +1133,144 @@ check("der Heartbeat ruft _install_roll_weiter() auf",
 main.utcnow = _echt_jetzt
 main.paket_gebaut_aktuell = _echt_gebaut
 
+# ======================================================================
+print("--- Teil 3: Agent, Abruf und Pruefung ---")
+
+
+def agent_laden(name: str, mit_schluessel=True):
+    """agent.py aus einer Kopie, mit eigener agent.conf und Testschluessel."""
+    ordner = TMP / f"agent-{name}"
+    ordner.mkdir()
+    shutil.copy(WURZEL / "agent" / "agent.py", ordner / "agent.py")
+    (ordner / "agent.conf").write_text("server = http://127.0.0.1:1\n",
+                                       encoding="utf-8")
+    if mit_schluessel:
+        (ordner / "release_key.pub").write_text(oeffentlich_b64 + "\n")
+    spec = importlib.util.spec_from_file_location(f"co37agent_{name}",
+                                                  ordner / "agent.py")
+    modul = importlib.util.module_from_spec(spec)
+    sys.modules[f"co37agent_{name}"] = modul
+    spec.loader.exec_module(modul)
+    return modul, ordner
+
+
+ag, ag_ordner = agent_laden("iw")
+
+# Gleichlauf: jeder Fall aus Teil 1 entscheidet der Agent wie das Backend.
+abweichend_entschieden = []
+for name, daten in FAELLE + [("gut", roh)]:
+    a_backend = bool(abgelehnt(installpaket.lies_erklaerung, daten))
+    a_agent = bool(abgelehnt(ag.lies_erklaerung_agent, daten))
+    if a_backend != a_agent:
+        abweichend_entschieden.append(name)
+check("Agent und Backend lesen die Erklaerung gleich", not abweichend_entschieden,
+      abweichend_entschieden)
+check("... und liefern dieselben Werte",
+      ag.lies_erklaerung_agent(roh) == installpaket.lies_erklaerung(roh))
+
+check("Signaturpruefung im Agenten nimmt die echte an",
+      not abgelehnt(ag.pruefe_erklaerung_signatur, roh, zeile))
+for name, daten, z in SIG_FAELLE:
+    check(f"Agent lehnt ab: {name}",
+          bool(abgelehnt(ag.pruefe_erklaerung_signatur, daten, z)))
+ag_ohne, _ = agent_laden("ohne", mit_schluessel=False)
+check("Agent ohne release_key.pub lehnt ab, auch bei echter Signatur",
+      bool(abgelehnt(ag_ohne.pruefe_erklaerung_signatur, roh, zeile)))
+
+# install_holen mit Ersatz fuer den Server
+MSI_AG = b"MSI-fuer-den-Agenten"
+erk_ag = installpaket.schreibe_erklaerung(
+    "co37-agent-0.52.0.msi", "0.52.0", hashlib.sha256(MSI_AG).hexdigest(),
+    "3.14.10", {"certifi": "2026.10.23"})
+
+
+def server_ersatz(modul, erk, sig, msi, grenze_verletzt=False):
+    abrufe = []
+
+    def api(method, path, **kw):
+        abrufe.append(path)
+        return {"erklaerung": erk.decode("utf-8"), "signatur": sig}
+
+    def herunterladen(path, max_bytes, timeout):
+        abrufe.append(path)
+        if len(msi) > max_bytes:
+            raise ValueError("zu gross")
+        return msi
+
+    modul.api = api
+    modul._herunterladen = herunterladen
+    return abrufe
+
+
+sig_ag = f"v1 ed25519 {b64(privat.sign(erk_ag))}\n"
+abrufe = server_ersatz(ag, erk_ag, sig_ag, MSI_AG)
+daten_ag, msi_ag = ag.install_holen()
+check("install_holen liefert Erklaerung und MSI",
+      daten_ag.get("version") == "0.52.0" and msi_ag == MSI_AG)
+check("... Erklaerung zuerst, dann das MSI",
+      abrufe == ["/api/v1/agent/install-package",
+                 "/api/v1/agent/install-package/msi"], abrufe)
+
+abrufe = server_ersatz(ag, erk_ag, f"v1 ed25519 {b64(fremd.sign(erk_ag))}\n", MSI_AG)
+grund = abgelehnt(ag.install_holen)
+check("falsche Signatur: abgelehnt", bool(grund), grund)
+check("... und das MSI wird gar nicht abgerufen",
+      "/api/v1/agent/install-package/msi" not in abrufe, abrufe)
+
+server_ersatz(ag, erk_ag, sig_ag, MSI_AG + b"x")
+check("MSI mit geaendertem Byte: abgelehnt", bool(abgelehnt(ag.install_holen)))
+check("Abrufgrenze 40 MB", ag.INSTALL_MAX_BYTES == 40 * 1024 * 1024)
+server_ersatz(ag, erk_ag, sig_ag, b"x" * (ag.INSTALL_MAX_BYTES + 1))
+check("MSI ueber 40 MB: abgelehnt", bool(abgelehnt(ag.install_holen)))
+
+# Art bestimmen
+STAND_OK = {"python": "3.14.10", "packages": {"certifi": "2026.10.23"}}
+LZ_OK = {"zustand": "ok"}
+ERK = ag.lies_erklaerung_agent(erk_ag)
+
+
+def art(installiert, stand=STAND_OK, laufzeit=LZ_OK):
+    try:
+        return ag.install_art(ERK, installiert, stand, laufzeit)
+    except ValueError as exc:
+        return f"ValueError:{exc}"
+
+
+check("hoehere Version: upgrade", art("0.51.7") == "upgrade", art("0.51.7"))
+check("gleiche Version, gleicher Stand: aktuell", art("0.52.0") == "aktuell")
+check("gleiche Version, andere Bibliothek: reparatur",
+      art("0.52.0", {"python": "3.14.10", "packages": {"certifi": "1.0"}})
+      == "reparatur")
+check("gleiche Version, andere Python-Fassung: reparatur",
+      art("0.52.0", {"python": "3.14.9", "packages": {"certifi": "2026.10.23"}})
+      == "reparatur")
+check("gleiche Version, Laufzeit unvollstaendig: reparatur",
+      art("0.52.0", laufzeit={"zustand": "unvollstaendig"}) == "reparatur")
+check("gleiche Version, Laufzeit unpruefbar: reparatur",
+      art("0.52.0", laufzeit={"zustand": "unpruefbar"}) == "reparatur")
+check("niedrigere Version: abgelehnt", art("0.52.1").startswith("ValueError"),
+      art("0.52.1"))
+check("laufzeit.json fehlt (Version unbekannt): upgrade", art(None) == "upgrade")
+
+# Die installierte Paketversion kommt aus laufzeit.json, nicht aus agent.py
+(ag_ordner / "laufzeit.json").write_text(_json.dumps(
+    {"version": "0.51.2", "dateien": {}}), encoding="utf-8")
+check("installierte_paketversion liest laufzeit.json",
+      ag.installierte_paketversion(ag_ordner) == "0.51.2",
+      ag.installierte_paketversion(ag_ordner))
+check("... und nicht AGENT_VERSION",
+      ag.installierte_paketversion(ag_ordner) != ag.AGENT_VERSION)
+(ag_ordner / "laufzeit.json").write_text('{"version": "../x", "dateien": {}}')
+check("installierte_paketversion mit Unfug: None",
+      ag.installierte_paketversion(ag_ordner) is None)
+(ag_ordner / "laufzeit.json").unlink()
+check("installierte_paketversion ohne Datei: None",
+      ag.installierte_paketversion(ag_ordner) is None)
+
+check("Reparaturhinweis im Agenten empfiehlt kein /fa mehr",
+      "msiexec /fa" not in (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8")
+      .split("def stand_melden", 1)[1].split("\ndef ", 1)[0])
+
 # ----------------------------------------------------------------------
 print()
 print("Alle Pruefungen bestanden." if not fails

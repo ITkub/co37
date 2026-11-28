@@ -1243,8 +1243,11 @@ def stand_melden(jetzt: Optional[float] = None) -> Optional[dict]:
                 + (", ".join(_STAND_LAUFZEIT["abweichend"]) or "-")
                 + (f"; weitere {_STAND_LAUFZEIT['mehr']}"
                    if _STAND_LAUFZEIT["mehr"] else "")
-                + ". Das Paket muss repariert werden: msiexec /fa "
-                  "<ProductCode> /qn REBOOT=ReallySuppress", err=True)
+                + ". Das Paket muss repariert werden - in CO-37 mit "
+                  "\"Paket installieren\", von Hand mit msiexec /i "
+                  "<Paket mit Originalnamen> REINSTALL=ALL REINSTALLMODE=a "
+                  "/qn REBOOT=ReallySuppress (nicht /fa: dabei geht "
+                  "REBOOT verloren, und der Host startet neu)", err=True)
         _STAND_ZUSTAND = zustand
     return stand
 
@@ -2858,6 +2861,196 @@ def pruefe_code_signatur(code: str, signatur: str) -> tuple[bool, str]:
         return False, "Die Signatur des Agent-Codes laesst sich nicht pruefen."
     return True, ""
 
+
+
+# ======================================================================
+# Installationsweg: signiertes Windows-MSI (B-2026-11-17-01)
+# ======================================================================
+# Ein Installer, den SYSTEM ausfuehrt, ist beliebiger Code. Er kommt nur
+# mit der Signatur des Herausgebers auf den Host, und geprueft wird HIER,
+# nicht auf dem Server: ein kompromittierter Server kann zur Installation
+# auffordern, aber kein Paket unterschieben und keine aeltere Fassung
+# einspielen.
+#
+# Format der Erklaerung und der Signatur: backend/installpaket.py. Diese
+# Datei ist ein Nachbau, weil agent.py allein laufen muss; die Pruefreihe
+# installationsweg verlangt, dass beide dieselben Faelle gleich
+# entscheiden.
+INSTALL_FORMAT = "co37-install-v1"
+INSTALL_ERKLAERUNG_MAX = 4096
+# Das MSI misst rund 18 MB. Die Grenze laesst Platz fuer eine groessere
+# Laufzeit und bleibt unter der ZIP-Grenze des Servers (50 MB).
+INSTALL_MAX_BYTES = 40 * 1024 * 1024
+INSTALL_TIMEOUT = 300
+_IW_VERSION = re.compile(r"\d+\.\d+\.\d+")
+_IW_SHA256 = re.compile(r"[0-9a-f]{64}")
+_IW_PAKET = re.compile(r"([a-z0-9][a-z0-9._-]*)==([0-9A-Za-z.+!-]+)")
+_IW_SCHLUESSEL = ("format", "datei", "version", "sha256", "python")
+
+
+def lies_erklaerung_agent(roh: bytes) -> dict:
+    """Wie installpaket.lies_erklaerung(): streng, jede Abweichung ValueError."""
+    if not isinstance(roh, (bytes, bytearray)) or not roh:
+        raise ValueError("Erklaerung ist leer")
+    if len(roh) > INSTALL_ERKLAERUNG_MAX:
+        raise ValueError("Erklaerung ist zu gross")
+    if b"\r" in roh or not roh.endswith(b"\n"):
+        raise ValueError("Erklaerung hat kein reines LF-Format")
+    try:
+        text = bytes(roh).decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Erklaerung ist kein UTF-8") from None
+    zeilen = text[:-1].split("\n")
+    if len(zeilen) < len(_IW_SCHLUESSEL) + 1:
+        raise ValueError("Erklaerung ist unvollstaendig")
+    werte = {}
+    for erwartet, zeile in zip(_IW_SCHLUESSEL, zeilen):
+        schluessel, _, wert = zeile.partition("=")
+        if schluessel != erwartet:
+            raise ValueError(f"erwartet {erwartet}=")
+        werte[schluessel] = wert
+    if werte["format"] != INSTALL_FORMAT:
+        raise ValueError("unbekanntes Format")
+    pakete = {}
+    for zeile in zeilen[len(_IW_SCHLUESSEL):]:
+        schluessel, _, wert = zeile.partition("=")
+        treffer = _IW_PAKET.fullmatch(wert) if schluessel == "paket" else None
+        if not treffer:
+            raise ValueError("unerwartete Zeile")
+        name, fassung = treffer.groups()
+        if name in pakete:
+            raise ValueError(f"Bibliothek doppelt: {name}")
+        pakete[name] = fassung
+    if not pakete or list(pakete) != sorted(pakete):
+        raise ValueError("Bibliotheken fehlen oder sind nicht sortiert")
+    if not _IW_VERSION.fullmatch(werte["version"]) \
+            or werte["datei"] != f"co37-agent-{werte['version']}.msi" \
+            or not _IW_SHA256.fullmatch(werte["sha256"]) \
+            or not _IW_VERSION.fullmatch(werte["python"]):
+        raise ValueError("Feld ausserhalb des Musters")
+    return {"datei": werte["datei"], "version": werte["version"],
+            "sha256": werte["sha256"], "python": werte["python"],
+            "pakete": pakete}
+
+
+def pruefe_erklaerung_signatur(roh: bytes, sig_zeile: str) -> None:
+    """
+    Signatur "v1 ed25519 <base64url>" ueber die Bytes der Erklaerung,
+    gegen den ausgelieferten release_key.pub.
+
+    Ohne Schluessel wird ABGELEHNT - anders als bei self_update(), wo ein
+    Host ohne Schluessel ungeprueft annimmt. Dort ist das ein
+    Uebergangsfall aus der Zeit vor der Signaturpflicht; hier gibt es
+    keinen Uebergang, der Weg setzt die Pruefung voraus.
+    """
+    if not signaturzwang():
+        raise ValueError("Kein release_key.pub - ohne Signaturpruefung wird "
+                         "nichts installiert.")
+    import base64
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if not isinstance(sig_zeile, str) or not sig_zeile.endswith("\n") \
+            or sig_zeile.count("\n") != 1 or "\r" in sig_zeile:
+        raise ValueError("Signaturdatei ist nicht genau eine Zeile")
+    teile = sig_zeile[:-1].split(" ")
+    if len(teile) != 3 or teile[0] != "v1" or teile[1] != "ed25519" \
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", teile[2]):
+        raise ValueError("Signaturzeile hat nicht die Form v1 ed25519 <wert>")
+
+    def unb64(text: str) -> bytes:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(
+            unb64(PUB_DATEI.read_text(encoding="ascii").strip()))
+        pub.verify(unb64(teile[2]), bytes(roh))
+    except InvalidSignature:
+        raise ValueError("Signatur passt nicht zur Erklaerung") from None
+    except (ValueError, OSError):
+        raise ValueError("Signatur oder Schluessel nicht lesbar") from None
+
+
+def _herunterladen(path: str, max_bytes: int, timeout: int) -> bytes:
+    """Holt eine Datei vom eigenen Server, mit Groessen- und Zeitgrenze."""
+    headers = dict(HEADERS)
+    headers["X-Agent-Token"] = TOKEN
+    ende = time.monotonic() + timeout
+    teile, laenge = [], 0
+    with requests.get(f"{SERVER}{path}", headers=headers, verify=VERIFY,
+                      timeout=60, stream=True) as resp:
+        resp.raise_for_status()
+        for block in resp.iter_content(1024 * 1024):
+            laenge += len(block)
+            if laenge > max_bytes:
+                raise ValueError(f"Paket groesser als {max_bytes} Byte")
+            if time.monotonic() > ende:
+                raise ValueError("Zeitgrenze fuer den Abruf ueberschritten")
+            teile.append(block)
+    return b"".join(teile)
+
+
+def install_holen() -> tuple[dict, bytes]:
+    """
+    Erklaerung, Signatur und MSI vom eigenen Server. Die Signatur wird
+    geprueft, BEVOR das MSI geholt wird; danach dessen SHA-256 gegen die
+    Erklaerung. Rueckgabe: (Erklaerung, MSI-Bytes). Jede Ablehnung ValueError.
+    """
+    antwort = api("GET", "/api/v1/agent/install-package", timeout=60)
+    if not isinstance(antwort, dict):
+        raise ValueError("Unerwartete Antwort des Servers")
+    erk = str(antwort.get("erklaerung", "")).encode("utf-8")
+    pruefe_erklaerung_signatur(erk, str(antwort.get("signatur", "")))
+    daten = lies_erklaerung_agent(erk)
+    msi = _herunterladen("/api/v1/agent/install-package/msi",
+                         INSTALL_MAX_BYTES, INSTALL_TIMEOUT)
+    if hashlib.sha256(msi).hexdigest() != daten["sha256"]:
+        raise ValueError("SHA-256 des MSI passt nicht zur Erklaerung")
+    return daten, msi
+
+
+def installierte_paketversion(wurzel: Optional[Path] = None) -> Optional[str]:
+    """
+    Die Fassung des installierten MSI - aus laufzeit.json, NICHT aus
+    AGENT_VERSION. Nach einer Selbstaktualisierung traegt agent.py schon
+    die neue Nummer, das MSI darunter noch die alte (am 2026-11-28 auf dem
+    Testhost: agent.py 0.51.7, MSI 0.51.2). Ein Vergleich gegen
+    AGENT_VERSION wuerde dort "gleich" sagen und eine Reparatur mit einem
+    Paket fremder ProductVersion versuchen.
+
+    None heisst unbekannt (laufzeit.json gibt es erst seit 0.51.3).
+    """
+    wurzel = Path(wurzel) if wurzel else Path(__file__).resolve().parent
+    try:
+        roh = json.loads((wurzel / LAUFZEIT_LISTE).read_text(encoding="utf-8"))
+        fassung = str(roh.get("version", ""))
+    except Exception:  # noqa: BLE001
+        return None
+    return fassung if _IW_VERSION.fullmatch(fassung) else None
+
+
+def _fassung(text: str) -> tuple:
+    return tuple(int(x) for x in text.split("."))
+
+
+def install_art(erklaerung: dict, installiert: Optional[str],
+                stand: Optional[dict], laufzeit: Optional[dict]) -> str:
+    """
+    upgrade (hoehere Version), reparatur (gleiche Version, Stand weicht ab)
+    oder aktuell (nichts zu tun - Schutz gegen Schleifen). Eine niedrigere
+    Version als die installierte ist ValueError: auch ein echt signiertes
+    altes Paket wird nicht eingespielt.
+    """
+    neu = erklaerung["version"]
+    if installiert is None or _fassung(neu) > _fassung(installiert):
+        return "upgrade"
+    if _fassung(neu) < _fassung(installiert):
+        raise ValueError(f"niedriger: Paket {neu}, installiert {installiert}")
+    stimmt = (isinstance(stand, dict)
+              and stand.get("python") == erklaerung["python"]
+              and stand.get("packages") == erklaerung["pakete"]
+              and isinstance(laufzeit, dict) and laufzeit.get("zustand") == "ok")
+    return "aktuell" if stimmt else "reparatur"
 
 def self_update() -> tuple[bool, str, bool]:
     """
