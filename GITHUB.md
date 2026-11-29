@@ -167,7 +167,7 @@ Das alte Skript liegt noch daneben, wird aber nicht mehr verwendet.
 
 Seit dem Installationsweg (B-2026-11-17-01) baut der Herausgeber das
 Windows-MSI selbst und legt es signiert ins Release-ZIP
-(`agent-pakete/`). Server holen es mit dem Update, Agenten installieren es
+(`packaging/agent-pakete/`). Server holen es mit dem Update, Agenten installieren es
 über CO-37, und jeder Agent prüft die Signatur selbst. Auf GitHub bleibt
 es bei einem `.zip` und einem `.zip.sig`.
 
@@ -190,5 +190,10 @@ mit dem privaten Schlüssel. Deshalb in zwei Teilen:
    signiert. Abweichen darf nur `RECORD` in den `*.dist-info`-Ordnern.
 6. Hochladen, Digest abgleichen und taggen wie bei jedem Release.
 
-Ohne `--msi` entsteht das ZIP wie bisher, ohne `agent-pakete/`. Dann baut
+Das Paket liegt unter `packaging/`, weil auch ein Watcher bis 0.51.x
+dieses Verzeichnis beim Update mitkopiert. Führt noch der alte Watcher das
+Update aus, baut er zwar ein eigenes MSI; der neue Watcher ersetzt es
+gleich nach seinem Start durch das signierte, mit derselben Prüfung.
+
+Ohne `--msi` entsteht das ZIP wie bisher, ohne `packaging/agent-pakete/`. Dann baut
 jeder Server sein MSI selbst.

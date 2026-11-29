@@ -47,7 +47,15 @@ VERZEICHNISSE = ["backend", "frontend", "agent", "packaging", "tests"]
 # Entsteht nur mit --msi, nur fuer die Dauer des Baus, und wird vor jedem
 # Bau entfernt: ein liegengebliebener Ordner aus einem frueheren Lauf
 # darf nie in ein Paket wandern, zu dessen Version er nicht gehoert.
-AGENT_PAKETE = "agent-pakete"
+#
+# Unter packaging/ und nicht auf oberster Ebene: der Watcher bis 0.51.x
+# kopiert packaging/ beim Update vollstaendig mit, alles andere verwirft
+# er. So kommt das Paket auch dann auf den Server, wenn noch der ALTE
+# Watcher das Update ausfuehrt; der neue holt die Uebernahme nach seinem
+# Start nach (signiertes_paket_nachholen). Gemessen am 2026-11-28.
+# packaging/ wird ohnehin gesammelt - deshalb steht der Ordner unten in
+# sammle() nicht noch einmal.
+AGENT_PAKETE = "packaging/agent-pakete"
 DATEIEN = [
     "update_watcher.py", "setup.sh", "build_packages.sh",
     "build_release.sh", "build_release.py", "migrate_to_co37.sh",
@@ -213,7 +221,7 @@ def sammle() -> list:
             return False
         return not any(p.name.endswith(e) or e == p.name for e in AUSSCHLUSS)
 
-    for name in VERZEICHNISSE + [AGENT_PAKETE]:
+    for name in VERZEICHNISSE:
         d = HIER / name
         if not d.is_dir():
             continue

@@ -51,7 +51,7 @@ agent/agent.py.sha256
 
 # Arbeitsordner von build_release.py --msi (signiertes Windows-Agentenpaket).
 # Lebt nur waehrend des Baus und gehoert ins ZIP, nicht ins Repository.
-agent-pakete/
+packaging/agent-pakete/
 *.deb
 *.msi
 packaging/cache/

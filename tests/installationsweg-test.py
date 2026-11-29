@@ -718,6 +718,14 @@ code, aus = bau(k, ["--msi", str(msi_attrappe)], msi_ergebnis=([], "9.9.8"))
 check("--msi mit falscher MSI-Version bricht ab", code != 0, aus[-200:])
 check("... ohne ZIP", not list(k.glob("co37_v*.zip")))
 
+# Ort des signierten Pakets im Release-ZIP. Unter packaging/, weil der
+# Watcher bis 0.51.x genau dieses Verzeichnis beim Update mitkopiert: so
+# kommt das Paket auch dann auf den Server, wenn der ALTE Watcher das Update
+# ausfuehrt (gemessen am 2026-11-28: auf oberster Ebene verwarf er es).
+AP = "packaging/agent-pakete"
+check("build_release legt das Paket unter packaging/agent-pakete ab",
+      'AGENT_PAKETE = "packaging/agent-pakete"' in (WURZEL / "build_release.py").read_text())
+
 k = repo_kopie("bau-abw")
 bau(k, ["--nur-stempeln", "9.9.9"])
 code, aus = bau(k, ["--msi", str(msi_attrappe)],
@@ -725,7 +733,7 @@ code, aus = bau(k, ["--msi", str(msi_attrappe)],
 check("--msi bricht bei Abweichung im Inhalt ab", code != 0, aus[-200:])
 check("... vor dem Signieren (keine .sig, kein ZIP)",
       not list(k.glob("co37_v*")) and not (k / "agent" / "agent.py.sig").exists()
-      and not (k / "agent-pakete").exists())
+      and not (k / AP).exists())
 
 k = repo_kopie("bau-ohne-stempel")
 code, aus = bau(k, ["--msi", str(msi_attrappe)], msi_ergebnis=([], "9.9.9"))
@@ -741,12 +749,12 @@ check("ZIP entstanden", len(zips) == 1)
 if zips:
     with _zip.ZipFile(zips[0]) as zf:
         namen = set(zf.namelist())
-        pfx = "agent-pakete/co37-agent-9.9.9.msi"
+        pfx = f"{AP}/co37-agent-9.9.9.msi"
         check("ZIP enthaelt MSI, Erklaerung und Signatur",
               {pfx, pfx + ".erklaerung", pfx + ".erklaerung.sig"} <= namen,
-              sorted(n for n in namen if n.startswith("agent-pakete")))
+              sorted(n for n in namen if n.startswith(AP)))
         check("agent-pakete enthaelt nichts sonst",
-              len([n for n in namen if n.startswith("agent-pakete/")]) == 3)
+              len([n for n in namen if n.startswith(AP + "/")]) == 3)
         if pfx + ".erklaerung" in namen:
             erk = zf.read(pfx + ".erklaerung")
             daten = installpaket.lies_erklaerung(erk)
@@ -764,7 +772,7 @@ if zips:
                                 zf.read(pfx + ".erklaerung.sig").decode(), pub))
     check("ZIP unter MAX_ZIP_BYTES (50 MB)",
           zips[0].stat().st_size < 50 * 1024 * 1024, zips[0].stat().st_size)
-check("Arbeitsordner agent-pakete ist danach weg", not (k / "agent-pakete").exists())
+check("Arbeitsordner agent-pakete ist danach weg", not (k / AP).exists())
 
 # Befund der Gesamtpruefung: geprueft wurde die Quelldatei, signiert eine
 # spaeter angelegte Kopie. Wer die Quelle dazwischen tauscht, bekaeme
@@ -791,30 +799,30 @@ zips = list(k.glob("co37_v9_9_9.zip"))
 if zips:
     with _zip.ZipFile(zips[0]) as zf:
         check("... signiert ist genau das Gepruefte",
-              zf.read("agent-pakete/co37-agent-9.9.9.msi") == b"GEPRUEFT" * 1000)
+              zf.read(f"{AP}/co37-agent-9.9.9.msi") == b"GEPRUEFT" * 1000)
 else:
     check("... ZIP fuer den Tauschfall entstanden", False)
 
 k = repo_kopie("bau-innen")
 bau(k, ["--nur-stempeln", "9.9.9"])
-(k / "agent-pakete").mkdir()
-(k / "agent-pakete" / "co37-agent-9.9.9.msi").write_bytes(b"INNEN" * 1000)
-code, aus = bau(k, ["--msi", str(k / "agent-pakete" / "co37-agent-9.9.9.msi"),
+(k / AP).mkdir()
+(k / AP / "co37-agent-9.9.9.msi").write_bytes(b"INNEN" * 1000)
+code, aus = bau(k, ["--msi", str(k / AP / "co37-agent-9.9.9.msi"),
                     "--kein-archiv"], msi_ergebnis=([], "9.9.9"))
 check("--msi mit Quelle in agent-pakete: klare Ablehnung vor dem Leeren",
       code != 0 and "Arbeitsordner" in aus
-      and (k / "agent-pakete" / "co37-agent-9.9.9.msi").exists(), aus[-300:])
+      and (k / AP / "co37-agent-9.9.9.msi").exists(), aus[-300:])
 
 k = repo_kopie("bau-alt")
-(k / "agent-pakete").mkdir()
-(k / "agent-pakete" / "co37-agent-0.0.1.msi").write_bytes(b"alt")
+(k / AP).mkdir()
+(k / AP / "co37-agent-0.0.1.msi").write_bytes(b"alt")
 code, aus = bau(k, ["9.9.9", "--kein-archiv"])
 check("Bau ohne --msi laeuft wie bisher", code == 0, aus[-300:])
 zips = list(k.glob("co37_v9_9_9.zip"))
 if zips:
     with _zip.ZipFile(zips[0]) as zf:
         check("ohne --msi kein agent-pakete im ZIP, auch bei Altbestand",
-              not any(n.startswith("agent-pakete") for n in zf.namelist()))
+              not any(n.startswith(AP) for n in zf.namelist()))
 
 # ----------------------------------------------------------------------
 print("--- Teil 1: Watcher uebernimmt die signierte MSI ---")
@@ -846,8 +854,8 @@ def watcher_umgebung(name: str, version="9.9.9", msi=b"MSI-Inhalt",
     root = basis / "root"
     shutil.copytree(base, root)
     if not ohne_pakete:
-        ap = root / "agent-pakete"
-        ap.mkdir()
+        ap = root / AP
+        ap.mkdir(parents=True)
         name_msi = f"co37-agent-{version}.msi"
         (ap / name_msi).write_bytes(msi)
         erk = installpaket.schreibe_erklaerung(
@@ -922,7 +930,7 @@ check("MSI fuer eine andere Agent-Version wird nicht uebernommen",
       not ok and not any(pkg.iterdir()), zeilen)
 
 root, pkg = watcher_umgebung("extra")
-(root / "agent-pakete" / "beilage.exe").write_bytes(b"x")
+(root / AP / "beilage.exe").write_bytes(b"x")
 ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
 check("agent-pakete mit fremder Datei wird nicht uebernommen",
       not ok and not any(pkg.iterdir()), zeilen)
@@ -963,6 +971,42 @@ check("Erklaerung wird als letzte Datei abgelegt",
 check("Fehler beim Ablegen: keine halbe Uebernahme zurueck",
       not ok and sorted(p.name for p in pkg.iterdir()) == [],
       sorted(p.name for p in pkg.iterdir()))
+
+# Nachholen beim Start (C6, 2026-11-28): hat der alte Watcher das Update
+# ausgefuehrt, liegt das Paket unter BASE/packaging/agent-pakete, im
+# Paketordner aber ein selbst gebautes MSI ohne Erklaerung.
+def nachhol_umgebung(name, **kw):
+    root, pkg = watcher_umgebung(name, **kw)
+    if (root / AP).is_dir():
+        shutil.copytree(root / AP, watcher.BASE / AP)
+    (pkg / "co37-agent-9.9.9.msi").write_bytes(b"SELBST GEBAUT")
+    return pkg
+
+
+pkg = nachhol_umgebung("nach")
+zeilen = watcher.signiertes_paket_nachholen()
+check("Nachholen: signiertes MSI ersetzt das selbst gebaute",
+      (pkg / "co37-agent-9.9.9.msi").read_bytes() == b"MSI-Inhalt"
+      and (pkg / "co37-agent-9.9.9.msi.erklaerung").exists()
+      and any(e.get("k") == "pkg.log.signed_msi" for e in zeilen), zeilen)
+check("Nachholen: ein zweiter Start tut nichts", watcher.signiertes_paket_nachholen() == [])
+
+pkg = nachhol_umgebung("nach-ohne", ohne_pakete=True)
+check("Nachholen ohne Paket im Release: nichts, selbst gebautes bleibt",
+      watcher.signiertes_paket_nachholen() == []
+      and (pkg / "co37-agent-9.9.9.msi").read_bytes() == b"SELBST GEBAUT")
+
+pkg = nachhol_umgebung("nach-sig", signieren=False)
+zeilen = watcher.signiertes_paket_nachholen()
+check("Nachholen mit fremder Signatur: abgelehnt, selbst gebautes bleibt",
+      any(e.get("k") == "pkg.log.signed_msi_rejected" for e in zeilen)
+      and (pkg / "co37-agent-9.9.9.msi").read_bytes() == b"SELBST GEBAUT"
+      and not (pkg / "co37-agent-9.9.9.msi.erklaerung").exists(), zeilen)
+
+_qw = (WURZEL / "update_watcher.py").read_text(encoding="utf-8")
+_mw = _qw[_qw.find("\ndef main():"):]
+check("main() holt die Uebernahme vor der Schleife nach",
+      0 < _mw.find("signiertes_paket_nachholen()") < _mw.find("while True"))
 
 root, pkg = watcher_umgebung("pkglink")
 shutil.rmtree(pkg)

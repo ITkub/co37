@@ -4784,7 +4784,7 @@ def install_ablehnung(host, who, session) -> Optional[tuple]:
                      f"Erst den Agenten aktualisieren.")
     if signiertes_paket() is None:
         return 409, ("Kein signiertes Windows-Paket im Release. Der "
-                     "Installationsweg braucht ein Release mit agent-pakete/.")
+                     "Installationsweg braucht ein Release mit packaging/agent-pakete/.")
     offen = session.exec(select(Job).where(
         Job.host_id == host.id, Job.job_type == JobType.install,
         Job.state.in_([JobState.pending, JobState.running]))).first()

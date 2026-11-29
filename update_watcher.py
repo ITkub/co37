@@ -718,7 +718,7 @@ def signiertes_paket_uebernehmen(root: Path,
                                  pkg_dir: Path) -> tuple[bool, list[dict]]:
     """
     Uebernimmt das vom Herausgeber signierte Windows-Agentenpaket aus dem
-    Update (agent-pakete/) in den Paketordner (Installationsweg,
+    Update (packaging/agent-pakete/) in den Paketordner (Installationsweg,
     B-2026-11-17-01). Rueckgabe: (uebernommen, Protokollzeilen).
 
     Je Version gibt es genau EIN MSI, und zwar das signierte. Liegt es
@@ -735,7 +735,7 @@ def signiertes_paket_uebernehmen(root: Path,
     das ersetzt eine dort liegende Verknuepfung, statt ihr zu folgen
     (Muster F-29).
     """
-    quelle = root / "agent-pakete"
+    quelle = root / "packaging" / "agent-pakete"
     if not quelle.is_dir():
         return False, []
     zeilen = []
@@ -801,6 +801,27 @@ def signiertes_paket_uebernehmen(root: Path,
             return ablehnen(f"Kopieren fehlgeschlagen: {exc}")
     zeilen.append(eintrag("pkg.log.signed_msi", datei=name))
     return True, zeilen
+
+
+def signiertes_paket_nachholen() -> list[dict]:
+    """
+    Beim Start: hat noch der ALTE Watcher das Update ausgefuehrt, kennt er
+    die Uebernahme nicht und baut sein eigenes MSI. Das signierte Paket
+    liegt dann aber schon in BASE/packaging/agent-pakete, weil jeder
+    Watcher packaging/ mitkopiert. Hier wird es nachgeholt - mit derselben
+    Pruefung wie im Update (signiertes_paket_uebernehmen).
+
+    Nichts zu tun, wenn fuer die laufende Version schon eine Erklaerung im
+    Paketordner liegt oder das Release kein Paket mitbrachte.
+    """
+    pkg_dir = STATE_DIR / "packages"
+    version = _agent_version(BASE)
+    if not version or (pkg_dir / f"co37-agent-{version}.msi.erklaerung").is_file():
+        return []
+    if not (BASE / "packaging" / "agent-pakete").is_dir():
+        return []
+    _, zeilen = signiertes_paket_uebernehmen(BASE, pkg_dir)
+    return zeilen
 
 
 def _sha256_datei(pfad: Path) -> str:
@@ -1215,6 +1236,12 @@ def main():
 
     log(f"Watcher {WATCHER_VERSION} gestartet, beobachtet {STATUS_FILE} "
         f"und {BUILD_REQUEST}")
+
+    try:
+        for e in signiertes_paket_nachholen():
+            log(_journalzeile(e))
+    except Exception as exc:  # noqa: BLE001
+        log(f"Nachholen des signierten Pakets fehlgeschlagen: {exc}")
 
     while True:
         try:
