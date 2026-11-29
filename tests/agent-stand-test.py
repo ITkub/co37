@@ -1118,7 +1118,7 @@ _th.Thread(target=_srv.serve_forever, daemon=True).start()
 _url = f"https://127.0.0.1:{_srv.server_address[1]}/api/v1/ping"
 
 
-def _ueber_rueckfall(ca: Path):
+def _ueber_rueckfall(ca: Path, aufruf=None):
     """Der echte Adapter, Buendel fehlt, Systemvertrauen = ca."""
     import requests.adapters as _ad
     # Wie auf dem Host: keine Buendel-Variablen. requests nimmt sonst
@@ -1131,6 +1131,8 @@ def _ueber_rueckfall(ca: Path):
     os.environ.pop("CURL_CA_BUNDLE", None)
     os.environ["SSL_CERT_FILE"] = str(ca)
     try:
+        if aufruf is not None:
+            return aufruf(), None
         return agent._systemspeicher_session().request(
             "GET", _url, verify=agent.VERIFY, timeout=10), None
     except Exception as exc:  # noqa: BLE001
@@ -1150,6 +1152,22 @@ check("Rueckfall ueber echte TLS-Verbindung: kommt ohne Buendel durch",
 _r, _f = _ueber_rueckfall(_ca_fremd)
 check("... und prueft weiter: fremde CA wird abgelehnt",
       _r is None and isinstance(_f, _echte_requests.exceptions.SSLError), repr(_f)[:200])
+
+# Dasselbe fuer den Download des MSI (C6, 2026-11-29): der Heartbeat kam
+# durch, die Reparatur scheiterte trotzdem - _herunterladen() rief
+# requests.get direkt auf, am Rueckfall vorbei.
+_server_alt = agent.SERVER
+agent.SERVER = _url.rsplit("/api/", 1)[0]
+_d, _f = _ueber_rueckfall(_ca_echt, lambda: agent._herunterladen("/api/v1/ping", 1000, 30))
+check("Download (MSI-Weg) geht ohne Buendel ueber den Rueckfall", _d == b"{}", repr(_f)[:200])
+_d, _f = _ueber_rueckfall(_ca_fremd, lambda: agent._herunterladen("/api/v1/ping", 1000, 30))
+check("... und prueft weiter: fremde CA wird abgelehnt",
+      _d is None and isinstance(_f, _echte_requests.exceptions.SSLError), repr(_f)[:200])
+agent.SERVER = _server_alt
+_quelle_agent = Path(agent.__file__).read_text(encoding="utf-8")
+check("Agent ruft requests nur noch an einer Stelle auf (gemeinsamer Rueckfall)",
+      _quelle_agent.count("requests.get(") + _quelle_agent.count("requests.request(") == 1,
+      _quelle_agent.count("requests.get(") + _quelle_agent.count("requests.request("))
 _srv.shutdown()
 
 # Der Agent muss sich ohne Warnung uebersetzen lassen. Ungueltige

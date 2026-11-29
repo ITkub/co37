@@ -356,16 +356,17 @@ def _systemspeicher_session():
     return sitzung
 
 
-def api(method: str, path: str, payload=None, params=None, timeout=120, auth=True):
+def _anfrage(method: str, url: str, **argumente):
+    """
+    Die eine Stelle, an der der Agent requests aufruft - mit Rueckfall auf
+    den Zertifikatsspeicher des Systems. Jeder Weg zum Server geht hier
+    durch: am 2026-11-29 kam der Heartbeat ueber den Rueckfall, der
+    Download des MSI ging an ihm vorbei, und die Reparatur des Pakets
+    scheiterte an genau dem fehlenden Buendel, das sie ersetzen sollte.
+    """
     global RUECKFALL_AKTIV
-    url = f"{SERVER}{path}"
-    headers = dict(HEADERS)
-    if auth:
-        headers["X-Agent-Token"] = TOKEN
-    argumente = dict(json=payload, params=params, headers=headers,
-                     verify=VERIFY, timeout=timeout)
     try:
-        resp = requests.request(method, url, **argumente)
+        return requests.request(method, url, **argumente)
     except OSError as exc:
         if not _buendel_defekt(exc):
             raise
@@ -387,7 +388,15 @@ def api(method: str, path: str, payload=None, params=None, timeout=120, auth=Tru
                 "des Systems. Die mitgelieferte Laufzeit ist vermutlich "
                 "unvollstaendig.", err=True)
         RUECKFALL_AKTIV = True
-        resp = _systemspeicher_session().request(method, url, **argumente)
+        return _systemspeicher_session().request(method, url, **argumente)
+
+
+def api(method: str, path: str, payload=None, params=None, timeout=120, auth=True):
+    headers = dict(HEADERS)
+    if auth:
+        headers["X-Agent-Token"] = TOKEN
+    resp = _anfrage(method, f"{SERVER}{path}", json=payload, params=params,
+                    headers=headers, verify=VERIFY, timeout=timeout)
     resp.raise_for_status()
     return resp.json() if resp.content else {}
 
@@ -3032,8 +3041,8 @@ def _herunterladen(path: str, max_bytes: int, timeout: int) -> bytes:
     headers["X-Agent-Token"] = TOKEN
     ende = time.monotonic() + timeout
     teile, laenge = [], 0
-    with requests.get(f"{SERVER}{path}", headers=headers, verify=VERIFY,
-                      timeout=60, stream=True) as resp:
+    with _anfrage("GET", f"{SERVER}{path}", headers=headers, verify=VERIFY,
+                  timeout=60, stream=True) as resp:
         resp.raise_for_status()
         for block in resp.iter_content(1024 * 1024):
             laenge += len(block)
