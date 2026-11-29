@@ -601,6 +601,24 @@ Distribution.
 Der Neubau des Pakets ist also für **neue** Installationen nötig und immer
 dann, wenn sich die mitgelieferte Laufzeit ändert.
 
+**Seit 0.52.2 erledigt CO-37 das selbst**: bei *Paketupdate* oder *Laufzeit
+unvollständig* erscheint an der Hostzeile **Paket installieren**, dazu eine
+Sammelaktion mit Pilot. Der Agent holt das signierte MSI vom eigenen Server,
+prüft Signatur und SHA-256 und installiert es über eine einmalige
+SYSTEM-Aufgabe. Voraussetzung ist ein Agent ab 0.52.0, der über die
+Selbstaktualisierung kommt.
+
+**Einmal von Hand nötig** ist das MSI auf Hosts, die den Server gar nicht
+mehr erreichen: ein Agent vor 0.52.2, dem `certifi\cacert.pem` fehlt, kommt
+über TLS nicht mehr durch, auch nicht über den Rückfall auf den
+Zertifikatsspeicher von Windows (in 0.51.x wirkungslos, behoben in 0.52.2).
+Er bekommt dann weder die Selbstaktualisierung noch einen
+Installationsauftrag. Zu erkennen ist er daran, dass er sich seit dem
+Vorfall nicht mehr meldet. Reparatur von Hand, mit dem MSI unter seinem
+Originalnamen: `msiexec /i co37-agent-<version>.msi REINSTALL=ALL
+REINSTALLMODE=a /qn REBOOT=ReallySuppress`. Nicht `/fa` — dabei geht
+`REBOOT` verloren, und der Host startet neu.
+
 ---
 
 # System aktualisieren
@@ -667,6 +685,34 @@ Systempaket. `setup.sh` installiert es mit. Fehlt es, wird ein Update
 Ohne ausgelieferten `release_key.pub` wird nicht geprüft. Das ist der
 Zustand eines selbst gebauten Quellstands, und es ist dieselbe Regel wie
 im Backend.
+
+## Signaturverfahren und TR-02102-1
+
+Alle Signaturen von CO-37 – Release-ZIP, `agent.py`, Lizenzschlüssel und
+seit 0.52.2 das Windows-Agentenpaket – verwenden **Ed25519** mit einem
+einzigen Herausgeberschlüssel. Das ist eine **bewusste Abweichung von der
+BSI TR-02102-1** (Fassung 2026-01): Ed25519 kommt dort nicht vor; empfohlen
+sind unter anderem RSA ab 3000 Bit, ECDSA mit Brainpool-Kurven und die
+quantensicheren Verfahren ML-DSA, SLH-DSA, LMS/HSS und XMSS.
+
+Gründe: Die Prüfkette ist mit Ed25519 aufgebaut und gemessen, und ein
+zweiter Schlüssel ließe sich nur über einen signierten Agent-Update-Weg
+verteilen. Der Hash ist SHA-256, wie empfohlen. Der private Schlüssel liegt
+passphrasegeschützt beim Herausgeber, ohne Hardware-Token.
+
+Die TR empfiehlt klassische Signaturen voraussichtlich nur bis **Ende 2035**
+und für langlebige Produkte einen Upgradepfad auf quantensichere
+Update-Signaturen. Der Anschluss dafür ist die Formatkennung in jeder
+`.sig`-Datei (`v1 ed25519 …`); ein weiteres Verfahren wäre eine eigene
+Änderung.
+
+**Windows-Agentenpaket:** Der Herausgeber prüft das auf dem Baurechner
+gebaute MSI vor dem Signieren vollständig – alle Dateien gegen einen
+eigenen Referenzbau und die Tabellen (Sequenzen, CustomActions, Binary,
+Registry, Streams) gegen einen festen Sollstand. Signiert wird eine kurze
+Erklärung mit dem SHA-256 des MSI. Der Agent prüft die Signatur, bevor er
+das MSI überhaupt abruft, danach dessen SHA-256, und spielt eine ältere
+Version auch mit gültiger Signatur nicht ein.
 
 ## Wem die Dateien gehören
 

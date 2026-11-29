@@ -942,6 +942,7 @@ function renderUnit(h, i, admin, level = 0){
              <button data-act="patch" data-id="${h.id}">${t("act.patch")}</button>
              ${darfNeustart() ? `<button class="warn" data-act="reboot" data-id="${h.id}">${t("act.reboot")}</button>` : ""}
              <button data-act="detail" data-id="${h.id}">${t("act.history")}</button>`}
+        ${admin && brauchtPaket(h) ? `<button data-act="install" data-id="${h.id}">${t("act.install")}</button>` : ""}
         ${admin ? `<button data-act="edithost" data-id="${h.id}">…</button>` : ""}
       </div>
     </div>`;
@@ -1160,6 +1161,7 @@ const ACTIONS = {
   live:       (d) => showLive(+d.id, d.title),
   scan:       (d) => scan(+d.id),
   patch:      (d) => patch(+d.id),
+  install:    (d) => installHost(+d.id),
   reboot:     (d) => rebootHost(+d.id),
   detail:     (d) => detail(+d.id),
   edithost:   (d) => editHost(+d.id),
@@ -1279,10 +1281,46 @@ async function sammelAuftraege(hosts, senden){
 }
 
 // Meldung zu einer Sammelaktion: was angelegt wurde, und getrennt davon,
-// was wegen "offline" uebersprungen wurde.
-function sammelMeldung(schluessel, r){
-  if (r.angelegt > 0) toast(t(schluessel, { anzahl: r.angelegt }));
-  if (r.offline > 0) toast(t("msg.skipped_offline", { anzahl: r.offline }), r.angelegt === 0);
+// was wegen "offline" uebersprungen wurde. Gab es gar keinen Host, wird
+// auch das gesagt - vorher blieb die Oberflaeche dann stumm, und ein Klick
+// sah aus wie keiner.
+//
+// melden ist nur fuer die Pruefreihe austauschbar.
+function sammelMeldung(schluessel, r, melden = toast){
+  if (r.angelegt + r.offline + r.fehler === 0){
+    melden(t("msg.sammel_leer"), true);
+    return;
+  }
+  if (r.angelegt > 0) melden(t(schluessel, { anzahl: r.angelegt }));
+  if (r.offline > 0) melden(t("msg.skipped_offline", { anzahl: r.offline }), r.angelegt === 0);
+}
+
+// Installationsweg (B-2026-11-17-01): Windows-Hosts, deren Paket nicht
+// zum Release passt oder deren Laufzeit unvollstaendig ist. Genau die
+// Faelle, fuer die die Hostzeile bisher nur einen Hinweis zeigte.
+function brauchtPaket(h){
+  return !!h && h.os_type === "windows" && h.approval_state === "approved"
+    && (h.bundled_state === "abweichend" || h.laufzeit_state === "unvollstaendig");
+}
+
+// Einzelner Host. Eine Ablehnung des Servers (409: offline, Agent zu alt,
+// kein signiertes Paket) erscheint als Text - bewusst ohne ohneToast409.
+async function installHost(id){
+  if (!confirm(t("ask.install"))) return;
+  await api("POST", `/api/v1/hosts/${id}/jobs`, {job_type:"install", params:{}});
+  toast(t("msg.install_scheduled"));
+  afterAction();
+}
+
+// Sammelaktion: der Server legt nur fuer den Piloten sofort einen Auftrag
+// an, die uebrigen folgen nach der Bestaetigungszeit (install-rollout).
+async function installAll(melden = toast){
+  const hosts = HOSTS.filter(brauchtPaket);
+  if (!hosts.length){ melden(t("msg.install_none"), true); return; }
+  if (!confirm(t("ask.install_all", { anzahl: hosts.length }))) return;
+  const r = await api("POST", "/api/v1/install-rollout", { host_ids: hosts.map(h => h.id) });
+  melden(t("msg.install_rollout", { pilot: r.pilot, anzahl: r.offen }));
+  afterAction();
 }
 
 async function afterAction(){
@@ -2736,6 +2774,7 @@ document.getElementById("uFetch").onclick = async () => {
 document.getElementById("btnReload").onclick = () => load().then(() => toast(t("msg.refreshed")));
 document.getElementById("btnScanAll").onclick = scanAll;
 document.getElementById("btnScanPatchAll").onclick = scanPatchAll;
+document.getElementById("btnInstallAll").onclick = () => installAll();
 document.getElementById("filter").oninput = render;
 document.getElementById("fState").onchange = render;
 

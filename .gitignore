@@ -48,6 +48,10 @@ co37_v*.zip.sha256
 # Paket. Im Repository waere sie beim naechsten Commit an agent.py falsch.
 agent/agent.py.sig
 agent/agent.py.sha256
+
+# Arbeitsordner von build_release.py --msi (signiertes Windows-Agentenpaket).
+# Lebt nur waehrend des Baus und gehoert ins ZIP, nicht ins Repository.
+packaging/agent-pakete/
 *.deb
 *.msi
 packaging/cache/

@@ -13,10 +13,13 @@ gleich.
 """
 
 import argparse
+import base64
 import getpass
 import hashlib
+import importlib.util
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -39,6 +42,20 @@ HIER = Path(__file__).resolve().parent
 # backend, frontend, agent und packaging. Ein bereits installiertes
 # tools/ bleibt also stehen und muss von Hand weg.
 VERZEICHNISSE = ["backend", "frontend", "agent", "packaging", "tests"]
+
+# Das signierte Windows-Agentenpaket (Installationsweg, B-2026-11-17-01).
+# Entsteht nur mit --msi, nur fuer die Dauer des Baus, und wird vor jedem
+# Bau entfernt: ein liegengebliebener Ordner aus einem frueheren Lauf
+# darf nie in ein Paket wandern, zu dessen Version er nicht gehoert.
+#
+# Unter packaging/ und nicht auf oberster Ebene: der Watcher bis 0.51.x
+# kopiert packaging/ beim Update vollstaendig mit, alles andere verwirft
+# er. So kommt das Paket auch dann auf den Server, wenn noch der ALTE
+# Watcher das Update ausfuehrt; der neue holt die Uebernahme nach seinem
+# Start nach (signiertes_paket_nachholen). Gemessen am 2026-11-28.
+# packaging/ wird ohnehin gesammelt - deshalb steht der Ordner unten in
+# sammle() nicht noch einmal.
+AGENT_PAKETE = "packaging/agent-pakete"
 DATEIEN = [
     "update_watcher.py", "setup.sh", "build_packages.sh",
     "build_release.sh", "build_release.py", "migrate_to_co37.sh",
@@ -399,6 +416,86 @@ def signiere_agent() -> bool:
 
 
 # ======================================================================
+# Signiertes Windows-Agentenpaket (--msi)
+# ======================================================================
+def msi_pruefen(msi: Path) -> tuple:
+    """
+    Inhalt des MSI gegen die Quellen (tools/msi-inhalt.py), auf diesem
+    Rechner. Rueckgabe: (Abweichungen, ProductVersion).
+
+    Eigene Funktion, damit die Pruefreihe sie ersetzen kann - msiexec gibt
+    es nur unter Windows.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "co37_msi_inhalt", HIER / "tools" / "msi-inhalt.py")
+    modul = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modul)
+    return modul.pruefe_msi(msi, HIER / "agent" / "agent.py",
+                            HIER / "backend" / "release_key.pub")
+
+
+def msi_kopieren(msi: Path, version: str) -> Path:
+    """
+    Kopiert das MSI nach agent-pakete/, BEVOR es geprueft wird. Geprueft,
+    gehasht und signiert wird danach nur diese Kopie: wer die Quelldatei
+    nach der Pruefung tauscht, aendert nichts mehr am Paket.
+    """
+    ziel = HIER / AGENT_PAKETE
+    shutil.rmtree(ziel, ignore_errors=True)
+    ziel.mkdir()
+    kopie = ziel / f"co37-agent-{version}.msi"
+    shutil.copyfile(msi, kopie)
+    return kopie
+
+
+def agent_pakete_anlegen(kopie: Path, version: str):
+    """
+    Legt neben der gepruefften Kopie (msi_kopieren) Erklaerung und Signatur
+    an und prueft die Signatur gegen den ausgelieferten Schluessel -
+    denselben, den der Agent spaeter benutzt.
+    """
+    sys.path.insert(0, str(HIER / "backend"))
+    import installpaket  # noqa: E402
+    spec = importlib.util.spec_from_file_location(
+        "co37_build_msi_release", HIER / "packaging" / "build_msi.py")
+    bm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bm)
+
+    ziel = kopie.parent
+    name = kopie.name
+    pins = bm.lies_pins((HIER / "agent" / "requirements.txt")
+                        .read_text(encoding="utf-8"))
+    erklaerung = ziel / (name + ".erklaerung")
+    erklaerung.write_bytes(installpaket.schreibe_erklaerung(
+        name, version, hashlib.sha256(kopie.read_bytes()).hexdigest(),
+        bm.PY_VERSION, {bm.normname(n): v for n, v in pins.items()}))
+
+    werkzeug = HIER / "tools" / "sign-release.py"
+    r = subprocess.run([sys.executable, str(werkzeug), "--erklaerung",
+                        str(erklaerung)], capture_output=True, text=True,
+                       env=_kindumgebung())
+    sig = erklaerung.with_name(erklaerung.name + ".sig")
+    if r.returncode != 0 or not sig.is_file():
+        shutil.rmtree(ziel, ignore_errors=True)
+        fehler(f"Erklaerung zum MSI nicht signiert: "
+               f"{(r.stdout + r.stderr).strip()[-200:]}")
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PublicKey)
+    roh = (HIER / "backend" / "release_key.pub").read_text(encoding="ascii").strip()
+    pub = Ed25519PublicKey.from_public_bytes(
+        base64.urlsafe_b64decode(roh + "=" * (-len(roh) % 4)))
+    try:
+        installpaket.pruefe_signatur(erklaerung.read_bytes(),
+                                     sig.read_text(encoding="ascii"), pub)
+    except ValueError as exc:
+        shutil.rmtree(ziel, ignore_errors=True)
+        fehler(f"Signatur der Erklaerung passt nicht zum ausgelieferten "
+               f"Schluessel: {exc}")
+    print(f"{AGENT_PAKETE}/{name} samt Erklaerung signiert")
+
+
+# ======================================================================
 def main():
     p = argparse.ArgumentParser(description="CO-37 Update-Paket bauen.")
     p.add_argument("version", nargs="?", help="Version, sonst backend/VERSION")
@@ -408,14 +505,27 @@ def main():
                    help="alte Pakete liegen lassen statt ins Archiv zu schieben")
     p.add_argument("--behalten", type=int, default=2,
                    help="wie viele Pakete im Ordner bleiben (Vorgabe 2)")
+    p.add_argument("--nur-stempeln", action="store_true",
+                   help="nur die Versionen setzen (Schritt 1 des Release-Baus); "
+                        "danach committen, pushen, MSI bauen, dann --msi")
+    p.add_argument("--msi", metavar="DATEI",
+                   help="vom Baurechner kopiertes Agent-MSI pruefen, signieren "
+                        "und ins Paket legen (Schritt 2); die Versionen muessen "
+                        "schon gestempelt sein")
     a = p.parse_args()
+    if a.nur_stempeln and a.msi:
+        fehler("--nur-stempeln und --msi schliessen sich aus.")
+    if a.msi and (a.no_sign or a.version):
+        fehler("--msi verlangt eine Signatur und nimmt die Version aus "
+               "backend/VERSION - keine Version und kein --no-sign angeben.")
+
 
     # Passphrase GANZ am Anfang, vor der ersten Schreiboperation. Steht
     # sie weiter unten, hat setze_versionen() die Versionsnummern schon in
     # agent.py, update_watcher.py und index.html geschrieben - und ein
     # Vertipper hinterlaesst einen halb angehobenen Arbeitsstand, den
     # niemand als solchen erkennt.
-    if not a.no_sign:
+    if not a.no_sign and not a.nur_stempeln:
         passphrase_vorbereiten()
 
     # Und aus demselben Grund AUCH die Geheimnissuche hierher, vor die
@@ -434,14 +544,56 @@ def main():
     # nicht dazu - sie prueft nach, was setze_versionen() geschrieben hat.
     pruefe_keine_geheimnisse()
 
+    # agent-pakete/ ist Arbeitsordner und wird gleich geleert; ein MSI
+    # darin waere danach weg.
+    if a.msi and (HIER / AGENT_PAKETE).resolve() in Path(a.msi).resolve().parents:
+        fehler(f"Das MSI liegt in {AGENT_PAKETE}/, dem Arbeitsordner dieses "
+               "Skripts - bitte von ausserhalb angeben.")
+
+    # Altbestand weg, bevor irgendetwas gesammelt wird.
+    shutil.rmtree(HIER / AGENT_PAKETE, ignore_errors=True)
+
+    if a.nur_stempeln:
+        vfile = HIER / "backend" / "VERSION"
+        if a.version:
+            with open(vfile, "w", encoding="ascii", newline="\n") as fh:
+                fh.write(a.version + "\n")
+        version = vfile.read_text(encoding="ascii").strip()
+        setze_versionen(version)
+        pruefe_versionen(version)
+        print(f"Versionen auf {version} gesetzt. Weiter: committen, pushen, "
+              f"MSI auf dem Baurechner aus diesem Commit bauen, dann "
+              f"build_release.py --msi <datei>.")
+        return
+
     vfile = HIER / "backend" / "VERSION"
     if a.version:
         with open(vfile, "w", encoding="ascii", newline="\n") as fh:
             fh.write(a.version + "\n")
     version = vfile.read_text(encoding="ascii").strip()
 
-    setze_versionen(version)
-    pruefe_versionen(version)
+    if a.msi:
+        # Gestempelt sein muss der Stand schon (Schritt 1): das MSI auf dem
+        # Baurechner enthaelt das gestempelte agent.py. Ein erneutes
+        # Stempeln hier aenderte nichts - und wenn doch, passte das MSI
+        # nicht mehr zum ZIP.
+        pruefe_versionen(version)
+        msi = Path(a.msi)
+        if not msi.is_file():
+            fehler(f"MSI nicht gefunden: {msi}")
+        msi = msi_kopieren(msi, version)
+        abweichungen, msi_version = msi_pruefen(msi)
+        if abweichungen or msi_version != version:
+            shutil.rmtree(HIER / AGENT_PAKETE, ignore_errors=True)
+        if abweichungen:
+            fehler("Das MSI passt nicht zu den Quellen und wird nicht "
+                   "signiert:\n  " + "\n  ".join(abweichungen[:20]))
+        if msi_version != version:
+            fehler(f"Das MSI hat die Version {msi_version or '?'}, gebaut wird "
+                   f"{version}.")
+    else:
+        setze_versionen(version)
+        pruefe_versionen(version)
 
     if not a.no_sign:
         signiere_agent()
@@ -449,6 +601,11 @@ def main():
         # Auch hier weg - siehe Begruendung in signiere_agent().
         (HIER / "agent" / "agent.py.sig").unlink(missing_ok=True)
         (HIER / "agent" / "agent.py.sha256").unlink(missing_ok=True)
+    # Getrennt vom Zweig oben: das else gehoert zur Signatur, nicht zum
+    # MSI. Haengt es an "if a.msi", loescht ein signierter Bau ohne MSI
+    # agent.py.sig gleich wieder (zweite Gesamtpruefung, 2026-11-29).
+    if a.msi:
+        agent_pakete_anlegen(msi, version)
 
     ziel = HIER / f"co37_v{version.replace('.', '_')}.zip"
     ziel.unlink(missing_ok=True)
@@ -456,6 +613,8 @@ def main():
     dateien = sammle()
     packe(ziel, dateien)
     pruefe_paket(ziel)
+
+    shutil.rmtree(HIER / AGENT_PAKETE, ignore_errors=True)
 
     groesse = ziel.stat().st_size
     summe = hashlib.sha256(ziel.read_bytes()).hexdigest()

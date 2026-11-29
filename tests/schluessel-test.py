@@ -32,6 +32,7 @@ Braucht kein Backend und kein Netz.
 """
 import base64
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -602,9 +603,14 @@ print("--- build_release.py ---")
 bau = (WURZEL / "build_release.py").read_text(encoding="utf-8")
 check("es wird genau einmal nach der Passphrase gefragt",
       bau.count("getpass.getpass(") == 1, bau.count("getpass.getpass("))
-check("alle drei Aufrufe des Werkzeugs bekommen die Umgebung mit",
-      bau.count("env=_kindumgebung()") == 3,
-      bau.count("env=_kindumgebung()"))
+# Abgezaehlt statt fest drei: seit dem Installationsweg (2026-11-28) gibt
+# es einen vierten Aufruf (--erklaerung). Jeder Aufruf des Werkzeugs ausser
+# der Passphrasenpruefung selbst muss die Umgebung bekommen - sonst fragt
+# genau dieser eine wieder unsichtbar nach.
+_aufrufe = len(re.findall(r"subprocess\.run\(\[sys\.executable, str\(werkzeug\)", bau))
+check("alle Aufrufe des Werkzeugs bekommen die Umgebung mit",
+      _aufrufe >= 4 and bau.count("env=_kindumgebung()") == _aufrufe - 1,
+      (_aufrufe, bau.count("env=_kindumgebung()")))
 check("die Passphrase wird vor dem Bauen geprueft",
       "--schluessel-pruefen" in bau)
 check("und landet nicht in os.environ des eigenen Prozesses",

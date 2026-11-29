@@ -41,6 +41,9 @@ class JobType(str, Enum):
     patch = "patch"
     reboot = "reboot"
     selfupdate = "selfupdate"     # Agent aktualisiert sich selbst
+    # Agent installiert das signierte Windows-MSI (Installationsweg,
+    # B-2026-11-17-01). Nur Windows, nur durch Administratoren.
+    install = "install"
 
 
 class JobState(str, Enum):

@@ -42,6 +42,8 @@ import syslogfwd
 import totp
 import license
 import migrate
+import installpaket
+import release_sig
 import update_manager
 import github_update
 from checkmk import CheckmkClient, CheckmkError
@@ -2691,9 +2693,82 @@ AGENT_REQ_SRC = Path(__file__).resolve().parent.parent / "agent" / "requirements
 _paket_soll_cache: dict = {}
 
 
-def paket_soll(wurzel: Optional[Path] = None) -> Optional[dict]:
+def signiertes_paket(pkg_dir: Optional[Path] = None,
+                     version: Optional[str] = None) -> Optional[dict]:
+    """
+    Die Erklaerung zum signierten Windows-Agentenpaket der aktuellen
+    Agent-Version, wenn sie im Paketordner liegt und ihre Signatur passt.
+    None heisst: kein signiertes Paket (dann gilt der alte Weg).
+
+    Den SHA-256 des MSI prueft der Watcher beim Uebernehmen und der Agent
+    vor der Installation; hier nicht, weil die Frage bei jedem Abruf der
+    Hostliste gestellt wird und das MSI 18 MB misst.
+    """
+    pkg_dir = pkg_dir or PKG_DIR
+    version = version or _agent_version_gemerkt()
+    name = f"co37-agent-{version}.msi"
+    erk, sig = pkg_dir / (name + ".erklaerung"), pkg_dir / (name + ".erklaerung.sig")
+    # Zwischengespeichert ueber die Aenderungszeiten - die Frage kommt bei
+    # jedem Abruf der Hostliste, je Host (agent-stand misst das).
+    try:
+        schluessel = (str(erk), erk.stat().st_mtime_ns, sig.stat().st_mtime_ns)
+    except OSError:
+        return None
+    gemerkt = _signiert_cache.get(schluessel)
+    if gemerkt is not None:
+        return gemerkt[0]
+    ergebnis = _signiertes_paket_lesen(erk, sig, name, version)
+    _signiert_cache.clear()
+    _signiert_cache[schluessel] = (ergebnis,)
+    return ergebnis
+
+
+_signiert_cache: dict = {}
+_agent_version_cache: dict = {}
+
+
+def _agent_version_gemerkt() -> str:
+    """agent_source_version(), gemerkt ueber die Aenderungszeit von agent.py."""
+    try:
+        stempel = AGENT_SRC.stat().st_mtime_ns
+    except OSError:
+        return agent_source_version()
+    if _agent_version_cache.get("stempel") != stempel:
+        _agent_version_cache.update(stempel=stempel, wert=agent_source_version())
+    return _agent_version_cache["wert"]
+
+
+def _signiertes_paket_lesen(erk: Path, sig: Path, name: str,
+                            version: str) -> Optional[dict]:
+    try:
+        if erk.is_symlink() or sig.is_symlink() or not erk.is_file():
+            return None
+        if erk.stat().st_size > installpaket.MAX_BYTES:
+            return None
+        roh = erk.read_bytes()
+        daten = installpaket.lies_erklaerung(roh)
+        if daten["version"] != version or daten["datei"] != name:
+            return None
+        if release_sig.zwang():
+            pub = release_sig._oeffentlich()
+            if pub is None:
+                return None
+            installpaket.pruefe_signatur(roh, sig.read_text(encoding="ascii"), pub)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return daten
+
+
+def paket_soll(wurzel: Optional[Path] = None,
+               pkg_dir: Optional[Path] = None) -> Optional[dict]:
     """
     Was das aktuelle Paket mitbringen wuerde: Python-Fassung und Pins.
+
+    Liegt ein signiertes Paket vor (Installationsweg), gilt dessen
+    Erklaerung - sie beschreibt das MSI, das wirklich verteilt wird. Nur
+    ohne sie wird wie bisher aus build_msi.py und requirements.txt
+    abgeleitet. wurzel ist nur fuer die Pruefung da und schaltet die
+    Erklaerung ab, solange pkg_dir nicht ausdruecklich gesetzt ist.
 
     None heisst "nicht feststellbar" - fehlende Datei, nicht auswertbarer
     Inhalt. Dann bleibt jeder Host unbekannt, statt dass eine Vermutung
@@ -2703,8 +2778,12 @@ def paket_soll(wurzel: Optional[Path] = None) -> Optional[dict]:
     Inhalt aendert sich nur mit einem Update, die Frage stellt sich aber
     bei jedem Abruf der Hostliste.
 
-    wurzel ist nur fuer die Pruefung da.
     """
+    if wurzel is None or pkg_dir is not None:
+        erklaerung = signiertes_paket(pkg_dir)
+        if erklaerung:
+            return {"python": erklaerung["python"],
+                    "packages": dict(erklaerung["pakete"])}
     bm = (wurzel / "packaging" / "build_msi.py") if wurzel else BUILD_MSI_SRC
     req = (wurzel / "agent" / "requirements.txt") if wurzel else AGENT_REQ_SRC
     try:
@@ -2771,7 +2850,7 @@ def paket_gebaut_aktuell(verzeichnis: Optional[Path] = None,
     gemerkt = _paket_gebaut_cache.get("stand")
     if stempel is not None and gemerkt and gemerkt[0] == stempel:
         return gemerkt[1]
-    antwort = _paket_passt(pfad, agent_source_version())
+    antwort = _paket_passt(pfad, _agent_version_gemerkt())
     if stempel is not None:
         _paket_gebaut_cache["stand"] = (stempel, antwort)
     return antwort
@@ -3345,6 +3424,10 @@ def agent_heartbeat(
     if host.approval_state == ApprovalState.approved:
         try:
             advance_agent_rollout(session)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _install_roll_weiter(session, host)
         except Exception:  # noqa: BLE001
             pass
 
@@ -4678,6 +4761,224 @@ def host_ist_online(host, now) -> bool:
     return (now - ensure_utc(host.last_seen)).total_seconds() <= AGENT_OFFLINE_AFTER
 
 
+# Erste Agent-Version, die den Auftrag install kennt. Die Reihenfolge auf
+# einem Host ist damit: erst selfupdate (bringt den Code), dann install.
+# Die Pruefreihe installationsweg verlangt, dass die Konstante zur
+# ausgelieferten agent.py passt.
+INSTALL_MIN_AGENT = "0.52.0"
+
+
+def install_ablehnung(host, who, session) -> Optional[tuple]:
+    """(HTTP-Code, Text) wenn ein install-Auftrag nicht angelegt wird."""
+    if not who.is_admin:
+        return 403, "Nur fuer Administratoren"
+    if getattr(host, "os_type", None) != OSType.windows:
+        return 422, "Der Installationsweg gibt es nur fuer Windows-Hosts."
+    if not host_ist_online(host, utcnow()):
+        return 409, "Host ist offline. Auftrag nicht angelegt."
+    ver = host.agent_version or ""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", ver) \
+            or update_manager.ist_neuer(INSTALL_MIN_AGENT, ver):
+        return 409, (f"Der Agent meldet {ver or 'keine Version'}; der "
+                     f"Installationsweg braucht mindestens {INSTALL_MIN_AGENT}. "
+                     f"Erst den Agenten aktualisieren.")
+    if signiertes_paket() is None:
+        return 409, ("Kein signiertes Windows-Paket im Release. Der "
+                     "Installationsweg braucht ein Release mit packaging/agent-pakete/.")
+    offen = session.exec(select(Job).where(
+        Job.host_id == host.id, Job.job_type == JobType.install,
+        Job.state.in_([JobState.pending, JobState.running]))).first()
+    if offen:
+        return 409, f"Fuer diesen Host laeuft schon ein install (Auftrag {offen.id})."
+    return None
+
+
+def _install_dateien(host) -> tuple:
+    """(Erklaerung, Signaturtext, MSI-Pfad) oder 404/403."""
+    require_approved(host)
+    if getattr(host, "os_type", None) != OSType.windows:
+        raise HTTPException(403, "Nur fuer Windows-Hosts")
+    daten = signiertes_paket()
+    if daten is None:
+        raise HTTPException(404, "Kein signiertes Windows-Paket im Release")
+    name = daten["datei"]
+    erk = PKG_DIR / (name + ".erklaerung")
+    sig = PKG_DIR / (name + ".erklaerung.sig")
+    msi = PKG_DIR / name
+    if msi.is_symlink() or not msi.is_file():
+        raise HTTPException(404, "Kein signiertes Windows-Paket im Release")
+    return erk, sig, msi
+
+
+class InstallRollout(BaseModel):
+    host_ids: list[KennungFeld] = PydField(default_factory=list, max_length=5000)
+
+
+INSTALL_ROLL = "install_roll"
+_INSTALL_SYSTEM = None
+
+
+def _install_system():
+    """Wer im Protokoll steht, wenn die Staffelung selbst Auftraege anlegt."""
+    global _INSTALL_SYSTEM
+    if _INSTALL_SYSTEM is None:
+        _INSTALL_SYSTEM = Principal("install-staffelung", Role.admin)
+    return _INSTALL_SYSTEM
+
+
+def _install_auftrag(session: Session, host, wer: str, request=None) -> Job:
+    job = Job(host_id=host.id, job_type=JobType.install, params={},
+              expires_at=utcnow() + timedelta(hours=1))
+    session.add(job)
+    audit(session, wer, "job.install", host.hostname, request)
+    return job
+
+
+def _install_roll_lesen(session: Session) -> Optional[dict]:
+    roh = _setting(session, INSTALL_ROLL)
+    if not roh:
+        return None
+    try:
+        stand = json.loads(roh)
+    except ValueError:
+        return None
+    return stand if isinstance(stand, dict) else None
+
+
+def _install_roll_schreiben(session: Session, stand: Optional[dict]):
+    set_setting(session, INSTALL_ROLL, json.dumps(stand) if stand else "")
+
+
+@app.post("/api/v1/install-rollout", dependencies=[Depends(require_login)])
+def install_rollout(payload: InstallRollout, request: Request,
+                    who: Principal = Depends(require_login),
+                    session: Session = Depends(get_session)):
+    """
+    Sammelaktion "Pakete installieren": zuerst ein Pilot, die uebrigen erst,
+    wenn der Pilot den erwarteten Stand PILOT_BESTAETIGUNG_MINUTEN lang
+    meldet (Muster A6). Weiter geht es im Heartbeat, ohne Hintergrunddienst
+    (_install_roll_weiter).
+    """
+    if not who.is_admin:
+        raise HTTPException(403, "Nur fuer Administratoren")
+    ids = list(dict.fromkeys(payload.host_ids))
+    if not ids:
+        raise HTTPException(422, "Keine Hosts ausgewaehlt.")
+    daten = signiertes_paket()
+    if daten is None:
+        raise HTTPException(409, "Kein signiertes Windows-Paket im Release.")
+    hosts = [h for h in (session.get(Host, i) for i in ids) if h is not None]
+    berechtigt = [h for h in hosts if install_ablehnung(h, who, session) is None]
+    if not berechtigt:
+        raise HTTPException(409, "Kein Host in der Auswahl kann das Paket jetzt "
+                                 "bekommen (Windows, online, Agent aktuell, "
+                                 "kein offener Auftrag).")
+    wunsch = roll_settings(session).get("agent_pilot_host", "")
+    pilot = next((h for h in berechtigt if str(h.id) == str(wunsch)), berechtigt[0])
+    # Vor dem Anlegen festhalten: der Auftrag des Piloten muss "seit Beginn"
+    # zaehlen, und sein created_at liegt sonst knapp davor.
+    begin = utcnow()
+    _install_auftrag(session, pilot, who.name, request)
+    offen = [h.id for h in hosts if h.id != pilot.id]
+    _install_roll_schreiben(session, {
+        "version": daten["version"], "pilot": pilot.id, "offen": offen,
+        "zustand": "pilot", "pilot_seit": "", "begin": begin.isoformat()})
+    audit(session, who.name, "install.rollout",
+          f"Pilot {pilot.hostname}, danach {len(offen)} weitere", request)
+    session.commit()
+    return {"pilot": pilot.hostname, "offen": len(offen)}
+
+
+def _install_roll_weiter(session: Session, host) -> None:
+    """
+    Fuehrt die Staffelung des Installationswegs fort - je Heartbeat fuer
+    genau den Host, der sich gerade meldet. Ohne Hintergrunddienst
+    (Architekturentscheidung "keine Scheduler-Daemons").
+    """
+    stand = _install_roll_lesen(session)
+    if not stand:
+        return
+    daten = signiertes_paket()
+    if daten is None or daten["version"] != stand.get("version"):
+        # Eine neue Paketversion verwirft die alte Staffelung: ihr Pilot
+        # hat ein anderes Paket bestaetigt.
+        _install_roll_schreiben(session, None)
+        return
+    zustand = stand.get("zustand")
+    jetzt = utcnow()
+
+    if zustand == "pilot" and host.id == stand.get("pilot"):
+        try:
+            begin = ensure_utc(datetime.fromisoformat(stand.get("begin", "")))
+        except ValueError:
+            begin = jetzt
+        letzter = session.exec(select(Job).where(
+            Job.host_id == host.id, Job.job_type == JobType.install,
+            Job.created_at >= begin).order_by(Job.created_at.desc())).first()
+        if letzter is not None and letzter.state == JobState.failed:
+            stand["zustand"] = "failed"
+            _install_roll_schreiben(session, stand)
+            return
+        if letzter is not None and letzter.state == JobState.done \
+                and bundled_vergleich(host)[0] == "gleich":
+            seit = stand.get("pilot_seit")
+            if not seit:
+                stand["pilot_seit"] = jetzt.isoformat()
+                _install_roll_schreiben(session, stand)
+                return
+            try:
+                erstmals = ensure_utc(datetime.fromisoformat(seit))
+            except ValueError:
+                erstmals = jetzt
+            if (jetzt - erstmals).total_seconds() / 60 >= PILOT_BESTAETIGUNG_MINUTEN:
+                stand["zustand"] = "rest" if stand.get("offen") else "done"
+                stand["pilot_seit"] = ""
+                _install_roll_schreiben(session, stand)
+            return
+        if stand.get("pilot_seit"):
+            stand["pilot_seit"] = ""
+            _install_roll_schreiben(session, stand)
+        return
+
+    if zustand == "rest" and host.id in (stand.get("offen") or []):
+        grund = install_ablehnung(host, _install_system(), session)
+        if grund is None:
+            _install_auftrag(session, host, _install_system().name)
+            stand["offen"].remove(host.id)
+        elif grund[0] == 422:
+            stand["offen"].remove(host.id)  # kein Windows-Host, wird es nie
+        if not stand["offen"]:
+            stand["zustand"] = "done"
+        _install_roll_schreiben(session, stand)
+
+
+@app.get("/api/v1/agent/install-package")
+def agent_install_package(x_agent_token: str = Header(...),
+                          session: Session = Depends(get_session)):
+    """
+    Erklaerung und Signatur zum signierten Windows-MSI (Installationsweg).
+
+    Getrennt vom MSI selbst: der Agent prueft zuerst die Signatur und
+    holt die 18 MB erst danach. Pruefen tut ausschliesslich der Agent -
+    der Server kann ihm kein Paket unterschieben, das der Herausgeber
+    nicht signiert hat.
+    """
+    erk, sig, _ = _install_dateien(host_by_token(x_agent_token, session))
+    try:
+        return {"erklaerung": erk.read_text(encoding="utf-8"),
+                "signatur": sig.read_text(encoding="ascii")}
+    except (OSError, UnicodeDecodeError):
+        raise HTTPException(404, "Kein signiertes Windows-Paket im Release")
+
+
+@app.get("/api/v1/agent/install-package/msi")
+def agent_install_package_msi(x_agent_token: str = Header(...),
+                              session: Session = Depends(get_session)):
+    _, _, msi = _install_dateien(host_by_token(x_agent_token, session))
+    return FileResponse(msi, media_type="application/octet-stream",
+                        filename=msi.name)
+
+
 @app.post("/api/v1/hosts/{host_id}/jobs", response_model=JobRead,
           dependencies=[Depends(require_login)])
 def create_job(
@@ -4729,6 +5030,17 @@ def create_job(
     # beides, deshalb hier nur fuer Administratoren.
     if payload.job_type == JobType.selfupdate and not who.is_admin:
         raise HTTPException(403, "Nur fuer Administratoren")
+
+    # Installationsweg: ein MSI, das SYSTEM ausfuehrt. Jede Ablehnung steht
+    # im Pruefprotokoll, nicht nur die Anlage - wer es versucht hat, soll
+    # nachlesbar sein.
+    if payload.job_type == JobType.install:
+        grund = install_ablehnung(host, who, session)
+        if grund:
+            audit(session, who.name, "job.install.abgelehnt",
+                  f"{host.hostname}: {grund[1]}", request)
+            session.commit()
+            raise HTTPException(grund[0], grund[1])
 
     # Sofort-Auftraege nur fuer Hosts, die gerade erreichbar sind.
     #
@@ -4871,6 +5183,12 @@ def create_job(
         params["grace_minutes"] = grace
     elif payload.job_type in (JobType.scan, JobType.patch):
         expires = (scheduled or utcnow()) + JOB_MAX_WAIT
+    elif payload.job_type == JobType.install:
+        # Angelegt wird nur fuer Hosts, die gerade melden; abgeholt wird
+        # beim naechsten Heartbeat. Eine Stunde genuegt - ein install, der
+        # Tage spaeter beim Wiederkommen anliefe, ist genau der Fall, den
+        # die Offline-Sperre ausschliesst.
+        expires = utcnow() + timedelta(hours=1)
 
     job = Job(
         host_id=host_id,

@@ -163,6 +163,42 @@ def signieren(pfad: Path):
     print("zum Abgleich von Hand.")
 
 
+def erklaerung_signieren(pfad: Path):
+    """
+    Signiert die Erklaerung zum Windows-Agentenpaket (Installationsweg).
+
+    Anders als beim ZIP werden die BYTES signiert, nicht ihr SHA-256, und
+    die Signaturdatei traegt Formatkennung und Verfahren:
+    "v1 ed25519 <base64url>". Format und Begruendung in
+    backend/installpaket.py.
+
+    Eine Erklaerung, die das Format verletzt, wird nicht signiert - eine
+    Signatur ueber etwas, das jeder Agent ablehnt, waere nur ein spaeter
+    gefundener Fehler.
+    """
+    if not pfad.is_file():
+        sys.exit(f"Datei nicht gefunden: {pfad}")
+    if not PRIVAT.is_file():
+        sys.exit(f"Kein privater Signaturschluessel unter {PRIVAT}.\n"
+                 f"Erst erzeugen:  python tools/sign-release.py --init")
+    sys.path.insert(0, str(PROJEKT / "backend"))
+    import installpaket  # noqa: E402
+
+    roh = pfad.read_bytes()
+    try:
+        installpaket.lies_erklaerung(roh)
+    except ValueError as exc:
+        sys.exit(f"Die Erklaerung ist ungueltig und wird nicht signiert: {exc}")
+
+    privat = schluessel.laden(PRIVAT, UMGEBUNG, ZWECK)
+    zeile = f"v1 ed25519 {_b64(privat.sign(roh))}\n"
+    sig_datei = pfad.with_name(pfad.name + ".sig")
+    with open(sig_datei, "w", encoding="ascii", newline="\n") as fh:
+        fh.write(zeile)
+    print(f"  Erklaerung: {pfad.name}")
+    print(f"  Signatur:   {sig_datei.name}")
+
+
 def pruefen(pfad: Path):
     """Gegenprobe mit dem ausgelieferten oeffentlichen Schluessel."""
     if not pfad.is_file():
@@ -223,6 +259,8 @@ def main():
                    help="Signatur-Schluesselpaar erzeugen (einmalig)")
     p.add_argument("--pruefen", metavar="ZIP",
                    help="vorhandene Signatur gegenpruefen")
+    p.add_argument("--erklaerung", metavar="DATEI",
+                   help="Erklaerung zum Windows-Agentenpaket signieren")
     p.add_argument("--sicherung", action="store_true",
                    help="privaten Schluessel druckfreundlich ausgeben")
     p.add_argument("--verschluesseln", action="store_true",
@@ -242,6 +280,8 @@ def main():
         return
     if a.sicherung:
         return sicherung()
+    if a.erklaerung:
+        return erklaerung_signieren(Path(a.erklaerung))
     if a.pruefen:
         return pruefen(Path(a.pruefen))
     if a.paket:
