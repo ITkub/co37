@@ -545,23 +545,47 @@ eigener PR nach Mikes Wahl:
 
 ### C6: Messung auf dem Windows-Testhost (Bedingung für ein Release mit Teil C)
 
-Mit einem Testrelease aus diesem Zweig, auf einem Testserver oder mit einem
-eigenen Bereich:
+Gemessen am 2026-11-28/29 mit den Testreleases 0.52.0 und 0.52.1 aus diesem
+Zweig, per Upload auf Mikes eigenem Server. Das echte Release ist 0.52.2;
+0.52.0 und 0.52.1 bleiben dauerhaft Teststände.
 
-- [ ] Der Upgrade-Auftrag von 0.51.7 auf die Testversion läuft durch. Der neue
-  Agent meldet den Soll-Stand, der Auftrag ist `done`, und es gibt
-  `CO37Agent`, aber nicht mehr `CO37Installation`.
-- [ ] `certifi\cacert.pem` löschen, dann `install` auslösen: `"reparatur"`,
-  die Datei ist wieder da.
-- [ ] Ein zweiter `install` bei stimmendem Stand ergibt „bereits aktuell“,
-  ohne `msiexec`.
-- [ ] Eine absichtlich kaputte MSI (signiert mit einem Testschlüssel auf dem
-  Testhost) schlägt fehl, der alte Agent läuft weiter und meldet `failed` mit
-  dem Protokoll.
-- [ ] Die Rechte von `C:\Program Files\CO37\installation` sind nach dem
-  Upgrade unverändert.
-- [ ] Ergebnisse in diesen Plan und ins Projektdokument
-  `agent-msi-ausrollen.md`.
+- [x] Upgrade: 0.51.2 → 0.52.0 (Auftrag 5177) und 0.52.0 → 0.52.1 (5191)
+  `done` mit `"upgrade"`, 27 s vom Anlegen bis zum Abschluss; danach
+  `CO37Agent`, kein `CO37Installation`, Laufzeit „ok“ mit der neuen Liste.
+- [x] `certifi\cacert.pem` gelöscht: Heartbeat über den Rückfall, Laufzeit
+  „unvollständig“, der Knopf „Paket installieren“ erscheint. Reparatur
+  (5193) `done` mit `"reparatur"`, die Datei ist wieder da (SHA-256 wie im
+  MSI), kein Neustart des Systems. Die Reparatur schreibt alle Dateien neu,
+  auch `agent.py`.
+- [x] Zweiter `install` bei stimmendem Stand (5194): „bereits aktuell“,
+  `msiexec.log` unverändert, keine Aufgabe.
+- [x] Kaputte MSI (Zufallsbytes, Erklärung mit Testschlüssel signiert, der
+  öffentliche Testschlüssel vorübergehend auf Server und Host; 5195):
+  `msiexec` 1620, Auftrag `failed` mit dem Ende des Protokolls, MSI 0.52.1
+  bleibt installiert, Agent läuft weiter. Zwischen Ende der Aufgabe und
+  Abschluss liegt bis zum nächsten Fünfminutentakt von `CO37Agent`.
+- [x] Rechte von `C:\Program Files\CO37\installation` nach dem Upgrade
+  unverändert geerbt wie bei M2.
+- [ ] Ergebnisse ins Projektdokument `agent-msi-ausrollen.md` (Abschluss).
+
+**Dabei gefunden und behoben**, jeweils mit Test, der zuerst rot war:
+
+1. Das Update auf 0.52.0 führte noch der alte Watcher aus. Er kannte die
+   Übernahme nicht, verwarf `agent-pakete/` und baute sein eigenes MSI.
+   Behoben in `67a2eff`: Das Paket liegt im ZIP unter
+   `packaging/agent-pakete/` (den Ordner kopiert jeder Watcher mit), der
+   neue Watcher holt die Übernahme beim Start nach. Live bestätigt beim
+   Update auf 0.52.1.
+2. Ohne `cacert.pem` kam der Rückfall auf den Systemspeicher nie durch:
+   requests prüft in `cert_verify()` die Bündeldatei trotz eigenem Kontext.
+   Der Fehler stammt aus 0.51.x. Behoben in `6265c9b`.
+3. Der Download des MSI ging am Rückfall vorbei (`requests.get` direkt).
+   Behoben in `98b97bb`: jeder Weg zum Server geht durch `_anfrage()`.
+
+**Offen, Mikes Einschätzung:** Hosts mit einem MSI ohne `laufzeit.json` (vor
+0.51.3) melden „unprüfbar“ und bekommen keinen Knopf. Das löst sich beim
+ersten Release, das Python oder eine Bibliothek anhebt, und gilt bis dahin
+als vernachlässigbar.
 
 ## Abschluss
 

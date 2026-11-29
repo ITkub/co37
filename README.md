@@ -668,6 +668,34 @@ Ohne ausgelieferten `release_key.pub` wird nicht geprüft. Das ist der
 Zustand eines selbst gebauten Quellstands, und es ist dieselbe Regel wie
 im Backend.
 
+## Signaturverfahren und TR-02102-1
+
+Alle Signaturen von CO-37 – Release-ZIP, `agent.py`, Lizenzschlüssel und
+seit 0.52.2 das Windows-Agentenpaket – verwenden **Ed25519** mit einem
+einzigen Herausgeberschlüssel. Das ist eine **bewusste Abweichung von der
+BSI TR-02102-1** (Fassung 2026-01): Ed25519 kommt dort nicht vor; empfohlen
+sind unter anderem RSA ab 3000 Bit, ECDSA mit Brainpool-Kurven und die
+quantensicheren Verfahren ML-DSA, SLH-DSA, LMS/HSS und XMSS.
+
+Gründe: Die Prüfkette ist mit Ed25519 aufgebaut und gemessen, und ein
+zweiter Schlüssel ließe sich nur über einen signierten Agent-Update-Weg
+verteilen. Der Hash ist SHA-256, wie empfohlen. Der private Schlüssel liegt
+passphrasegeschützt beim Herausgeber, ohne Hardware-Token.
+
+Die TR empfiehlt klassische Signaturen voraussichtlich nur bis **Ende 2035**
+und für langlebige Produkte einen Upgradepfad auf quantensichere
+Update-Signaturen. Der Anschluss dafür ist die Formatkennung in jeder
+`.sig`-Datei (`v1 ed25519 …`); ein weiteres Verfahren wäre eine eigene
+Änderung.
+
+**Windows-Agentenpaket:** Der Herausgeber prüft das auf dem Baurechner
+gebaute MSI vor dem Signieren vollständig – alle Dateien gegen einen
+eigenen Referenzbau und die Tabellen (Sequenzen, CustomActions, Binary,
+Registry, Streams) gegen einen festen Sollstand. Signiert wird eine kurze
+Erklärung mit dem SHA-256 des MSI. Der Agent prüft die Signatur, bevor er
+das MSI überhaupt abruft, danach dessen SHA-256, und spielt eine ältere
+Version auch mit gültiger Signatur nicht ein.
+
 ## Wem die Dateien gehören
 
 `/opt/co37` gehört **root**, nur `/opt/co37/data` gehört `co37`.
