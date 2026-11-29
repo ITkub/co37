@@ -556,6 +556,18 @@ def ist_tabellen(version="0.52.0"):
                       else (version if v == "{VERSION}" else v)] for k, v in z["Property"]]
     z["Upgrade"] = [[r[0], r[1], version] + r[3:] for r in z["Upgrade"]]
     z["Media"] = [[r[0], "412"] + r[2:] for r in z["Media"]]
+    # Verzeichnisbaum wie im echten MSI 0.52.1 (gemessen am 2026-11-29),
+    # verkuerzt: Wurzelkette plus zwei Ebenen darunter.
+    z["Directory"] = [["TARGETDIR", "", "SourceDir"],
+                      ["ProgramFiles64Folder", "TARGETDIR", "."],
+                      ["INSTALLDIR", "ProgramFiles64Folder", "CO37"],
+                      ["d_py", "INSTALLDIR", "python"],
+                      ["d_lib", "d_py", "Lib"]]
+    z["Component"] = [["c_agent", "{11111111-1111-1111-1111-111111111111}", "INSTALLDIR",
+                       "256", "", "f_agent"],
+                      ["c_lib", "{22222222-2222-2222-2222-222222222222}", "d_lib",
+                       "256", "", "f_lib"]]
+    z["CreateFolder"] = []
     return {"tabellen": list(SOLL_T["tabellen"]), "streams": ["agent.cab"],
             "storages": [], "zeilen": z}
 
@@ -599,6 +611,26 @@ T_FAELLE = [
     ("ProductVersion falsch", lambda x: [r.__setitem__(1, "0.51.0") for r in
                                          x["zeilen"]["Property"] if r[0] == "ProductVersion"]),
     ("Tabelle ohne Zeilen geliefert", lambda x: x["zeilen"].pop("CustomAction")),
+    # Befund der zweiten Gesamtpruefung: Directory und Component wurden
+    # nicht verglichen. Ein umgehaengtes INSTALLDIR saehe im Auszug gleich
+    # aus und installierte unter ProgramData, wo Benutzer schreiben duerfen.
+    ("INSTALLDIR unter einem anderen Standardordner", lambda x: x["zeilen"]["Directory"].__setitem__(
+        2, ["INSTALLDIR", "CommonAppDataFolder", "CO37"])),
+    ("zusaetzlicher Standardordner an der Wurzel", lambda x: x["zeilen"]["Directory"].append(
+        ["CommonAppDataFolder", "TARGETDIR", "."])),
+    ("Verzeichnis ausserhalb von INSTALLDIR", lambda x: x["zeilen"]["Directory"].append(
+        ["d_aus", "TARGETDIR", "aus"])),
+    ("Komponente ausserhalb von INSTALLDIR", lambda x: x["zeilen"]["Component"].append(
+        ["c_aus", "{33333333-3333-3333-3333-333333333333}", "TARGETDIR", "256", "", "f_aus"])),
+    ("Komponente in unbekanntem Verzeichnis", lambda x: x["zeilen"]["Component"].append(
+        ["c_x", "{44444444-4444-4444-4444-444444444444}", "gibtsnicht", "256", "", "f_x"])),
+    ("CreateFolder ausserhalb von INSTALLDIR", lambda x: x["zeilen"]["CreateFolder"].append(
+        ["TARGETDIR", "c_agent"])),
+    ("Feature geaendert", lambda x: x["zeilen"]["Feature"].__setitem__(
+        0, ["Main", "", "CO-37 Agent", "", "2", "1", "TARGETDIR", "0"])),
+    ("Directory nicht gelesen", lambda x: x["zeilen"].pop("Directory")),
+    ("Zyklus im Verzeichnisbaum", lambda x: x["zeilen"]["Directory"].extend(
+        [["d_a", "d_b", "a"], ["d_b", "d_a", "b"]])),
 ]
 for name, fn in T_FAELLE:
     r = mit(fn)
@@ -636,8 +668,26 @@ r, v = mi.pruefe_msi(TMP / "x.msi", agent_py, key)
 check("pruefe_msi: gleiche Dateien und Tabellen ergeben []", r == [] and v == "0.52.0", (r, v))
 mi.tabellen_lesen = lambda msi: (lambda x: (x["zeilen"]["CustomAction"].append(
     ["Boese", "34", "SystemFolder", "cmd /c calc", ""]), x)[1])(ist_tabellen())
+_aufgerufen = []
+_auszug_t = mi._auszug
+mi._auszug = lambda msi, ziel, log: (_aufgerufen.append(1), _auszug_t(msi, ziel, log))[1]
 r, v = mi.pruefe_msi(TMP / "x.msi", agent_py, key)
 check("pruefe_msi meldet eine fremde CustomAction", any("CustomAction" in z for z in r), r)
+# Befund der zweiten Gesamtpruefung: msiexec /a fuehrt die
+# AdminExecuteSequence aus - samt CustomActions. Die Tabellen muessen
+# deshalb VOR dem Auszug geprueft sein, und bei Abweichung darf /a gar
+# nicht erst laufen.
+check("pruefe_msi startet msiexec /a nicht, wenn die Tabellen abweichen",
+      _aufgerufen == [], _aufgerufen)
+mi.tabellen_lesen = lambda msi: ist_tabellen()
+_aufgerufen.clear()
+r, v = mi.pruefe_msi(TMP / "x.msi", agent_py, key)
+check("... mit stimmenden Tabellen laeuft der Auszug", _aufgerufen == [1] and r == [], (_aufgerufen, r))
+mi.tabellen_lesen = lambda msi: ist_tabellen("0.53.0")
+mi._auszug = lambda msi, ziel, log: (shutil.copytree(aus_t, ziel, dirs_exist_ok=True), "0.52.0")[1]
+r, v = mi.pruefe_msi(TMP / "x.msi", agent_py, key)
+check("pruefe_msi: Version aus Tabellen und Auszug muss gleich sein",
+      any("Version" in z or "version" in z for z in r), r)
 mi._auszug, mi.tabellen_lesen, mi._referenz_bauen = _alt
 
 # ----------------------------------------------------------------------
@@ -823,6 +873,12 @@ if zips:
     with _zip.ZipFile(zips[0]) as zf:
         check("ohne --msi kein agent-pakete im ZIP, auch bei Altbestand",
               not any(n.startswith(AP) for n in zf.namelist()))
+        # Befund der zweiten Gesamtpruefung: das else gegen die Signatur
+        # hing an "if a.msi" - ein signierter Bau ohne MSI loeschte
+        # agent.py.sig gleich wieder, und jeder Agent lehnte selfupdate ab.
+        check("ohne --msi bleibt agent.py.sig im ZIP",
+              "agent/agent.py.sig" in zf.namelist()
+              and len(zf.read("agent/agent.py.sig")) > 20, zf.namelist()[:5])
 
 # ----------------------------------------------------------------------
 print("--- Teil 1: Watcher uebernimmt die signierte MSI ---")

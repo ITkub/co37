@@ -140,10 +140,14 @@ zu seiner Datei einen eigenen Beweis. Das ist dasselbe Muster wie
     Dateitabelle oder über einen administrativen Auszug (`msiexec /a` in ein
     leeres Verzeichnis); welcher Weg ohne Zusatzwerkzeug geht, wird gemessen,
     bevor der Plan ihn festlegt.
+    *Nachtrag 2026-11-29:* `msiexec /a` führt die AdminExecuteSequence aus,
+    CustomActions eingeschlossen. Vor dem Auszug werden deshalb die Tabellen
+    ohne Installer-Engine gelesen und geprüft; nur wenn sie stimmen, läuft
+    `/a`.
   - Die MSI kommt per Kopie vom Linux-Server zum Signierrechner; der private
     Schlüssel verlässt den Signierrechner nie.
 - `build_release.py` signiert die MSI und legt sie samt Erklärung und Signatur
-  in das ZIP (Verzeichnis `agent-pakete/`). Ohne MSI ist das Verhalten wie
+  in das ZIP (Verzeichnis `packaging/agent-pakete/`, seit 2026-11-29). Ohne MSI ist das Verhalten wie
   heute (das ZIP enthält keine MSI, der Installationsweg meldet „kein Paket
   im Release", der Server baut wie bisher selbst).
 - **Die Erklärung** ist eine eigene Textdatei (UTF-8, Zeilenende LF, mit

@@ -597,12 +597,15 @@ def main():
 
     if not a.no_sign:
         signiere_agent()
-    if a.msi:
-        agent_pakete_anlegen(msi, version)
     else:
         # Auch hier weg - siehe Begruendung in signiere_agent().
         (HIER / "agent" / "agent.py.sig").unlink(missing_ok=True)
         (HIER / "agent" / "agent.py.sha256").unlink(missing_ok=True)
+    # Getrennt vom Zweig oben: das else gehoert zur Signatur, nicht zum
+    # MSI. Haengt es an "if a.msi", loescht ein signierter Bau ohne MSI
+    # agent.py.sig gleich wieder (zweite Gesamtpruefung, 2026-11-29).
+    if a.msi:
+        agent_pakete_anlegen(msi, version)
 
     ziel = HIER / f"co37_v{version.replace('.', '_')}.zip"
     ziel.unlink(missing_ok=True)

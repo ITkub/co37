@@ -18,14 +18,22 @@ was hier vorher geprueft wurde, und geprueft wird alles:
   - laufzeit.json neu berechnet ueber den Auszug selbst;
   - keine Datei, die in keiner dieser Quellen vorkommt.
 
-Dazu die TABELLEN des MSI: msiexec /a packt nur Dateien aus und fuehrt
-weder CustomAction noch Sequenzen aus. Genau dort koennte ein
+Dazu die TABELLEN des MSI, und zwar ZUERST. In den Tabellen koennte ein
 kompromittierter Baurechner SYSTEM-Code unterbringen (eine weitere
 CustomAction, eine DLL im Binary-Stream, eine geaenderte RegisterTask-
-Zeile), und die Dateipruefung saehe nichts. Deshalb werden die
-sicherheitsrelevanten Tabellen, die Tabellenliste, die Streams und die
-Storages exakt gegen packaging/msi-tabellen.json verglichen. Gemessen am
-2026-11-28: zwei Bauten desselben Commits sind dort gleich bis auf den
+Zeile, ein umgehaengtes INSTALLDIR), und die Dateipruefung saehe nichts.
+Und msiexec /a fuehrt selbst die AdminExecuteSequence aus, samt
+CustomActions daraus - auf dem Signierrechner, als dessen Benutzer.
+(Die Annahme im Plan, /a fuehre keine CustomAction aus, war falsch;
+Befund der zweiten Gesamtpruefung am 2026-11-29.) Deshalb werden die
+Tabellen ueber COM gelesen, ohne Installer-Engine, und erst wenn sie
+stimmen, laeuft /a.
+
+Verglichen werden die sicherheitsrelevanten Tabellen, die Tabellenliste,
+die Streams und die Storages exakt gegen packaging/msi-tabellen.json, und
+der Verzeichnisbaum nach seiner Gestalt (verzeichnisse_pruefen): er
+aendert sich mit jeder Bibliothek, seine Wurzel nie. Gemessen am
+2026-11-28: zwei Bauten desselben Commits sind gleich bis auf den
 ProductCode, der bei jedem Bau neu entsteht.
 
 Einzige Ausnahme bei den Dateien: RECORD in einem *.dist-info-Ordner. pip schreibt dort
@@ -269,6 +277,65 @@ def tabellen_vergleichen(ist: dict, soll: dict, version: str) -> list[str]:
         meldungen.append(f"Stream fehlt: {s}")
     for s in ist.get("storages", []):
         meldungen.append(f"Storage im MSI (eingebettete Transformation?): {s}")
+    meldungen += verzeichnisse_pruefen(ist.get("zeilen", {}))
+    return meldungen
+
+
+# Die einzige erlaubte Wurzel des Verzeichnisbaums (Directory, Parent,
+# DefaultDir). Gemessen am MSI 0.52.1 am 2026-11-29.
+WURZEL_VERZEICHNISSE = [["TARGETDIR", "", "SourceDir"],
+                        ["ProgramFiles64Folder", "TARGETDIR", "."],
+                        ["INSTALLDIR", "ProgramFiles64Folder", "CO37"]]
+
+
+def verzeichnisse_pruefen(zeilen: dict) -> list[str]:
+    """
+    Gestalt des Verzeichnisbaums: genau die Wurzelkette oben, jedes andere
+    Verzeichnis unter INSTALLDIR, jede Komponente und jeder CreateFolder-
+    Eintrag in einem solchen Verzeichnis. Ein Baurechner, der INSTALLDIR
+    unter ProgramData haengt (dort duerfen Benutzer schreiben) oder eine
+    Komponente nach C:\\ legt, faellt hier auf - der Auszug saehe gleich aus.
+    """
+    meldungen = []
+    verz = zeilen.get("Directory")
+    if not verz:
+        return ["Tabelle Directory nicht gelesen"]
+    eltern = {}
+    for r in verz:
+        if len(r) < 3:
+            meldungen.append(f"Directory: unlesbare Zeile {r}")
+            continue
+        if r[0] in eltern:
+            meldungen.append(f"Directory: doppelt {r[0]}")
+        eltern[r[0]] = r[1]
+    wurzel = {r[0] for r in WURZEL_VERZEICHNISSE}
+    for soll in WURZEL_VERZEICHNISSE:
+        if [list(r[:3]) for r in verz if r and r[0] == soll[0]] != [soll]:
+            meldungen.append(f"Directory: Wurzel {soll[0]} weicht ab")
+    for r in verz:
+        if len(r) >= 2 and r[0] not in wurzel and r[1] in ("", "TARGETDIR"):
+            meldungen.append(f"Directory: fremde Wurzel {r[0]} unter {r[1] or '(leer)'}")
+
+    def unter_installdir(d: str) -> bool:
+        gesehen = set()
+        while d not in ("INSTALLDIR", "") and d not in gesehen:
+            gesehen.add(d)
+            if d not in eltern:
+                return False
+            d = eltern[d]
+        return d == "INSTALLDIR"
+
+    for d in eltern:
+        if d not in wurzel and not unter_installdir(d):
+            meldungen.append(f"Directory: {d} liegt nicht unter INSTALLDIR")
+    for r in zeilen.get("Component") or []:
+        if len(r) < 3 or not unter_installdir(r[2]):
+            meldungen.append(f"Component: {r[0] if r else '?'} liegt nicht unter INSTALLDIR")
+    if not zeilen.get("Component"):
+        meldungen.append("Tabelle Component nicht gelesen oder leer")
+    for r in zeilen.get("CreateFolder") or []:
+        if not r or not unter_installdir(r[0]):
+            meldungen.append(f"CreateFolder: {r} liegt nicht unter INSTALLDIR")
     return meldungen
 
 
@@ -298,23 +365,35 @@ def pruefe_msi(msi: Path, agent_py: Path,
     Packt das MSI administrativ aus, baut die Referenz nach und vergleicht.
     Rueckgabe: (Abweichungen, ProductVersion). Nur unter Windows.
     """
+    # Erst die Tabellen, ohne Installer-Engine. msiexec /a fuehrt die
+    # AdminExecuteSequence aus; laeuft es auf ein manipuliertes MSI, ist
+    # es zu spaet - die Passphrase steht dann schon im Speicher.
+    try:
+        soll = json.loads(SOLL_TABELLEN.read_text(encoding="utf-8"))
+        ist = tabellen_lesen(msi)
+        tab_version = next((r[1] for r in ist.get("zeilen", {}).get("Property", [])
+                            if len(r) == 2 and r[0] == "ProductVersion"), "")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", tab_version):
+            return [f"ProductVersion in den Tabellen unbrauchbar: {tab_version[:20]}"], ""
+        meldungen = tabellen_vergleichen(ist, soll, tab_version)
+    except (OSError, ValueError, KeyError) as exc:
+        return [f"Tabellen nicht gepruefft: {exc}"], ""
+    if meldungen:
+        return meldungen, tab_version
+
     arbeit = Path(tempfile.mkdtemp(prefix="co37-msi-"))
     auszug, referenz = arbeit / "auszug", arbeit / "referenz"
     auszug.mkdir()
     try:
         version = _auszug(msi, auszug, arbeit / "auszug.log")
     except ValueError as exc:
-        return [str(exc)], ""
+        return [str(exc)], tab_version
+    if version != tab_version:
+        return [f"Version im Auszug {version or '?'}, in den Tabellen {tab_version}"], tab_version
     fehler = _referenz_bauen(referenz)
     if fehler:
         return [fehler], version
-    meldungen = vergleiche(auszug, referenz, agent_py, release_key)
-    try:
-        soll = json.loads(SOLL_TABELLEN.read_text(encoding="utf-8"))
-        meldungen += tabellen_vergleichen(tabellen_lesen(msi), soll, version)
-    except (OSError, ValueError, KeyError) as exc:
-        meldungen.append(f"Tabellen nicht gepruefft: {exc}")
-    return meldungen, version
+    return vergleiche(auszug, referenz, agent_py, release_key), version
 
 
 def _auszug(msi: Path, ziel: Path, protokoll: Path) -> str:

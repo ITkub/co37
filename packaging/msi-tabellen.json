@@ -167,6 +167,18 @@
    ]
   ],
   "Environment": [],
+  "Feature": [
+   [
+    "Main",
+    "",
+    "CO-37 Agent",
+    "",
+    "2",
+    "1",
+    "",
+    "0"
+   ]
+  ],
   "Icon": [],
   "IniFile": [],
   "InstallExecuteSequence": [

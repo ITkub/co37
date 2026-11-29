@@ -601,6 +601,24 @@ Distribution.
 Der Neubau des Pakets ist also für **neue** Installationen nötig und immer
 dann, wenn sich die mitgelieferte Laufzeit ändert.
 
+**Seit 0.52.2 erledigt CO-37 das selbst**: bei *Paketupdate* oder *Laufzeit
+unvollständig* erscheint an der Hostzeile **Paket installieren**, dazu eine
+Sammelaktion mit Pilot. Der Agent holt das signierte MSI vom eigenen Server,
+prüft Signatur und SHA-256 und installiert es über eine einmalige
+SYSTEM-Aufgabe. Voraussetzung ist ein Agent ab 0.52.0, der über die
+Selbstaktualisierung kommt.
+
+**Einmal von Hand nötig** ist das MSI auf Hosts, die den Server gar nicht
+mehr erreichen: ein Agent vor 0.52.2, dem `certifi\cacert.pem` fehlt, kommt
+über TLS nicht mehr durch, auch nicht über den Rückfall auf den
+Zertifikatsspeicher von Windows (in 0.51.x wirkungslos, behoben in 0.52.2).
+Er bekommt dann weder die Selbstaktualisierung noch einen
+Installationsauftrag. Zu erkennen ist er daran, dass er sich seit dem
+Vorfall nicht mehr meldet. Reparatur von Hand, mit dem MSI unter seinem
+Originalnamen: `msiexec /i co37-agent-<version>.msi REINSTALL=ALL
+REINSTALLMODE=a /qn REBOOT=ReallySuppress`. Nicht `/fa` — dabei geht
+`REBOOT` verloren, und der Host startet neu.
+
 ---
 
 # System aktualisieren

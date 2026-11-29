@@ -612,6 +612,10 @@ drei Startskripten, deren erste Zeile `#!/opt/co37/venv/bin/python` lautet.
 Folgen:
 - `--no-compile` und das Entfernen von `bin/` sind in A2 umgesetzt.
 - `RECORD` ist die einzige Datei, die abweichen darf.
+- *Berichtigt am 2026-11-29 (zweite Gesamtprüfung):* `msiexec /a` ist kein
+  reines Auspacken, es führt die AdminExecuteSequence samt CustomActions aus.
+  `tools/msi-inhalt.py` liest deshalb zuerst die Tabellen über COM, ohne
+  Installer-Engine, und startet `/a` nur, wenn sie stimmen.
 - `laufzeit.json` wird gegen den Auszug geprüft.
 - Die Version steht im /a-Protokoll als `Property(S): ProductVersion = …`.
 
