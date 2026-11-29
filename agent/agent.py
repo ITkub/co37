@@ -303,6 +303,19 @@ class _SystemspeicherAdapter(HTTPAdapter):
         kwargs["ssl_context"] = ssl.create_default_context()
         return super().init_poolmanager(*args, **kwargs)
 
+    def cert_verify(self, conn, url, verify, cert):
+        # requests prueft hier sonst die Buendeldatei - auch mit eigenem
+        # Kontext - und wirft dasselbe OSError wie ohne Rueckfall; dazu
+        # setzte es ca_certs auf genau diese Datei. Gemessen auf dem
+        # Windows-Testhost am 2026-11-29: der Rueckfall kam so nie durch.
+        # Geprueft wird weiter (CERT_REQUIRED), nur gegen den Kontext.
+        if url.lower().startswith("https") and verify:
+            conn.cert_reqs = "CERT_REQUIRED"
+            conn.ca_certs = None
+            conn.ca_cert_dir = None
+            return
+        super().cert_verify(conn, url, verify, cert)
+
 
 def _buendel_defekt(exc: BaseException) -> bool:
     """

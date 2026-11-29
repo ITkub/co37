@@ -1038,6 +1038,120 @@ if hasattr(agent, "RUECKFALL_AKTIV"):
     check("und fliegt unveraendert weiter",
           isinstance(f5, _echte_requests.exceptions.ConnectionError), f5)
 
+# ----------------------------------------------------------------------
+# Der Rueckfall gegen eine ECHTE TLS-Verbindung (C6, 2026-11-29). Die
+# Attrappe oben ersetzt die Sitzung und hat deshalb nie gezeigt, dass der
+# Adapter selbst durchkommt - er kam es nicht: requests prueft in
+# cert_verify() auch dann die Bueldeldatei, wenn ein SSL-Kontext
+# mitgegeben ist, und wirft dasselbe OSError noch einmal.
+#
+# Aufbau: lokaler HTTPS-Server mit eigener CA. Das mitgelieferte Buendel
+# zeigt ins Leere (wie auf dem Host), die CA ist nur ueber SSL_CERT_FILE
+# bekannt - das liest ssl.create_default_context() als Systemvertrauen.
+import datetime as _dt  # noqa: E402
+import http.server as _hs  # noqa: E402
+import ssl as _ssl  # noqa: E402
+import threading as _th  # noqa: E402
+from cryptography import x509 as _x509  # noqa: E402
+from cryptography.hazmat.primitives import hashes as _hashes  # noqa: E402
+from cryptography.hazmat.primitives import serialization as _ser  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec as _ec  # noqa: E402
+from cryptography.x509.oid import NameOID as _NameOID  # noqa: E402
+import ipaddress as _ip  # noqa: E402
+
+
+def _ca_und_server_zert(verz: Path, name: str):
+    jetzt = _dt.datetime.now(_dt.timezone.utc)
+    ca_key = _ec.generate_private_key(_ec.SECP256R1())
+    ca_name = _x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, f"Test-CA {name}")])
+    ca = (_x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+          .public_key(ca_key.public_key()).serial_number(_x509.random_serial_number())
+          .not_valid_before(jetzt - _dt.timedelta(days=1))
+          .not_valid_after(jetzt + _dt.timedelta(days=2))
+          .add_extension(_x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .add_extension(_x509.KeyUsage(True, False, False, False, False, True, True,
+                                        False, False), critical=True)
+          .add_extension(_x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+                         critical=False)
+          .sign(ca_key, _hashes.SHA256()))
+    key = _ec.generate_private_key(_ec.SECP256R1())
+    zert = (_x509.CertificateBuilder()
+            .subject_name(_x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, "127.0.0.1")]))
+            .issuer_name(ca_name).public_key(key.public_key())
+            .serial_number(_x509.random_serial_number())
+            .not_valid_before(jetzt - _dt.timedelta(days=1))
+            .not_valid_after(jetzt + _dt.timedelta(days=2))
+            .add_extension(_x509.SubjectAlternativeName(
+                [_x509.IPAddress(_ip.ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(_x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                ca_key.public_key()), critical=False)
+            .add_extension(_x509.ExtendedKeyUsage(
+                [_x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(ca_key, _hashes.SHA256()))
+    pem = _ser.Encoding.PEM
+    (verz / f"{name}-ca.pem").write_bytes(ca.public_bytes(pem))
+    (verz / f"{name}-zert.pem").write_bytes(zert.public_bytes(pem) + ca.public_bytes(pem))
+    (verz / f"{name}-key.pem").write_bytes(key.private_bytes(
+        pem, _ser.PrivateFormat.PKCS8, _ser.NoEncryption()))
+    return verz / f"{name}-ca.pem"
+
+
+class _Ok(_hs.BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *a):
+        pass
+
+
+_tls_verz = Path(tempfile.mkdtemp(prefix="co37-tls-"))
+_ca_echt = _ca_und_server_zert(_tls_verz, "echt")
+_ca_fremd = _ca_und_server_zert(_tls_verz, "fremd")
+_srv = _hs.HTTPServer(("127.0.0.1", 0), _Ok)
+_sctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+_sctx.load_cert_chain(_tls_verz / "echt-zert.pem", _tls_verz / "echt-key.pem")
+_srv.socket = _sctx.wrap_socket(_srv.socket, server_side=True)
+_th.Thread(target=_srv.serve_forever, daemon=True).start()
+_url = f"https://127.0.0.1:{_srv.server_address[1]}/api/v1/ping"
+
+
+def _ueber_rueckfall(ca: Path):
+    """Der echte Adapter, Buendel fehlt, Systemvertrauen = ca."""
+    import requests.adapters as _ad
+    # Wie auf dem Host: keine Buendel-Variablen. requests nimmt sonst
+    # deren Pfad statt des fehlenden Buendels, und der Fehler bleibt
+    # verdeckt (genau so in der ersten Fassung dieses Tests geschehen).
+    namen = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+    alt_pfad, alt_env = _ad.DEFAULT_CA_BUNDLE_PATH, {n: os.environ.get(n) for n in namen}
+    _ad.DEFAULT_CA_BUNDLE_PATH = str(_tls_verz / "fehlt" / "cacert.pem")
+    os.environ.pop("REQUESTS_CA_BUNDLE", None)
+    os.environ.pop("CURL_CA_BUNDLE", None)
+    os.environ["SSL_CERT_FILE"] = str(ca)
+    try:
+        return agent._systemspeicher_session().request(
+            "GET", _url, verify=agent.VERIFY, timeout=10), None
+    except Exception as exc:  # noqa: BLE001
+        return None, exc
+    finally:
+        _ad.DEFAULT_CA_BUNDLE_PATH = alt_pfad
+        for n, w in alt_env.items():
+            if w is None:
+                os.environ.pop(n, None)
+            else:
+                os.environ[n] = w
+
+
+_r, _f = _ueber_rueckfall(_ca_echt)
+check("Rueckfall ueber echte TLS-Verbindung: kommt ohne Buendel durch",
+      _r is not None and _r.status_code == 200, repr(_f)[:200])
+_r, _f = _ueber_rueckfall(_ca_fremd)
+check("... und prueft weiter: fremde CA wird abgelehnt",
+      _r is None and isinstance(_f, _echte_requests.exceptions.SSLError), repr(_f)[:200])
+_srv.shutdown()
+
 # Der Agent muss sich ohne Warnung uebersetzen lassen. Ungueltige
 # Escape-Sequenzen sind seit Python 3.12 eine Warnung und sollen
 # SyntaxError werden - dann laedt agent.py nicht mehr. Unter Windows
