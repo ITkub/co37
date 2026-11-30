@@ -1111,7 +1111,7 @@ class _FakeUname:
 
 
 def _aufraeum_lauf(sim_antwort, laufend=_v118, run_wirft=False,
-                   dpkg=_DPKG_ZEILEN, purge_code=0):
+                   dpkg=_DPKG_ZEILEN, purge_code=0, vgl_code=None):
     """kernel_aufraeumen() mit Attrappen; gibt (Aufrufe, Streams, Sink)."""
     aufrufe, strome, sink = [], [], _Sink()
 
@@ -1121,6 +1121,8 @@ def _aufraeum_lauf(sim_antwort, laufend=_v118, run_wirft=False,
             raise OSError("Platte weg")
         if cmd[0] == "dpkg-query":
             return 0, dpkg
+        if cmd[:2] == ["dpkg", "--compare-versions"]:
+            return vgl_code, "Zeitueberschreitung"
         if _ist_sim(cmd):
             return sim_antwort
         return 0, ""
@@ -1134,7 +1136,8 @@ def _aufraeum_lauf(sim_antwort, laufend=_v118, run_wirft=False,
     agent.is_proxmox = lambda: False
     os.uname = lambda: _FakeUname(laufend)
     agent_vgl = agent.kernel_vergleich
-    agent.kernel_vergleich = _vgl
+    if vgl_code is None:
+        agent.kernel_vergleich = _vgl
     try:
         agent.kernel_aufraeumen(sink)
     finally:
@@ -1209,6 +1212,13 @@ if callable(_kauf) and hasattr(agent, "kernel_vergleich"):
     _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK), purge_code=100)
     check("Purge scheitert: kein Wurf, Fehlzeile im Protokoll",
           any("100" in z for z in _sk.zeilen), _sk.zeilen)
+
+# dpkg scheitert (Zeitueberschreitung 124): nichts entfernen, nie raten
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK), vgl_code=124)
+    check("dpkg-Vergleich scheitert (124): kein purge",
+          not _str and not [c for c in _auf if _ist_sim(c)], _str)
+    check("dpkg-Vergleich scheitert (124): Protokollzeile mit Code",
+          any("124" in z for z in _sk.zeilen), _sk.zeilen)
 
 # der Versionsvergleich im Betrieb: dpkg --compare-versions, als Liste
 _vg = getattr(agent, "kernel_vergleich", None)

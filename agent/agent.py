@@ -1452,8 +1452,19 @@ def kernel_vergleich(a: str, b: str) -> int:
     """
     if a == b:
         return 0
-    code, _ = run(["dpkg", "--compare-versions", a, "gt", b], timeout=60)
-    return 1 if code == 0 else -1
+    code, out = run(["dpkg", "--compare-versions", a, "gt", b], timeout=60)
+    if code == 0:
+        return 1
+    if code == 1 and not out.strip():
+        # "nicht groesser": dpkg schweigt. Code 1 MIT Text kommt von
+        # run() bei einem Startfehler und ist kein Vergleichsergebnis.
+        return -1
+    # Zeitueberschreitung (124), Startfehler oder anderer Fehler:
+    # nicht raten, sonst ordnet die Sortierung beliebig und ein neuerer
+    # Kernel koennte auf der Entfernliste landen.
+    raise RuntimeError(
+        f"dpkg --compare-versions fehlgeschlagen (Code {code}): "
+        f"{out.strip()[:200]}")
 
 
 def kernel_aufraeum_plan(installiert: list, laufend: str, vergleich):
