@@ -12,6 +12,7 @@ Protokoll: agent.log neben dieser Datei, mit einer Vorgaengerfassung
 agent.log.1. Unter Windows laeuft der Agent ohne Konsole - ohne diese
 Datei ist jede Fehlermeldung unsichtbar.
 """
+import functools
 import hashlib
 import json
 import os
@@ -1410,6 +1411,157 @@ def apt_inst_zeile(line: str):
     return (m.group(1), m.group(2)) if m else None
 
 
+def kernel_aufraeumen_moeglich() -> bool:
+    """
+    Kann dieser Host alte Kernel aufraeumen? Wahr genau dann, wenn apt und
+    nicht Proxmox VE (dort heissen die Pakete proxmox-kernel/pve-kernel
+    und haengen an Metapaketen, die hier nicht angefasst werden).
+
+    Das Backend erkennt Debian/Ubuntu nicht an os_version, deshalb meldet
+    der Agent es im Heartbeat selbst.
+    """
+    return paketmanager() == "apt" and not is_proxmox()
+
+
+_KERNEL_IMAGE = re.compile(r"^linux-image-(\d[\w.+~-]*)$")
+# Das Paket muss aus der Datenbank stammen UND diesem Muster genuegen,
+# bevor sein Name in einen Befehl gelangt.
+_KERNEL_PAKET = re.compile(
+    r"^linux-(?:image|modules|modules-extra|headers)-\d[\w.+~-]*$")
+_KERNEL_BEGLEITER = ("linux-image-", "linux-modules-", "linux-modules-extra-",
+                     "linux-headers-")
+
+
+def kernel_variante(release: str) -> str:
+    """
+    Der Teil nach der Versionsnummer: '6.12.118+deb13-amd64' -> 'amd64',
+    '6.8.0-40-generic' -> 'generic', '6.1.0-30-cloud-amd64' ->
+    'cloud-amd64'. Erstes '-', dem ein Buchstabe folgt; '' wenn keins.
+    """
+    m = re.search(r"-(?=[A-Za-z])", release)
+    return release[m.end():] if m else ""
+
+
+def kernel_vergleich(a: str, b: str) -> int:
+    """
+    Vergleicht zwei Kernel-Releases derselben Variante mit
+    'dpkg --compare-versions' (Debian-Versionsregeln, nicht Textvergleich:
+    6.12.94 ist kleiner als 6.12.118). Positiv wenn a > b, negativ wenn
+    a < b, 0 wenn gleich. Beide Werte stammen aus der Paketdatenbank und
+    sind gegen _KERNEL_IMAGE geprueft; sie stehen als eigene Argumente.
+    """
+    if a == b:
+        return 0
+    code, _ = run(["dpkg", "--compare-versions", a, "gt", b], timeout=60)
+    return 1 if code == 0 else -1
+
+
+def kernel_aufraeum_plan(installiert: list, laufend: str, vergleich):
+    """
+    (behalten, entfernen) als Listen von Kernel-Releases. Reine Funktion.
+
+    Betrachtet werden nur Pakete 'linux-image-<release>' der Variante des
+    laufenden Kernels; Metapakete (linux-image-amd64), -dbg und fremde
+    Varianten (lowlatency, rt, ...) tauchen in keiner Liste auf.
+    Behalten: der laufende, jeder neuere, und der naechstaeltere. Ist der
+    laufende Kernel nicht unter den installierten, wird nichts entfernt.
+    """
+    variante = kernel_variante(laufend)
+    releases = []
+    for name in installiert:
+        m = _KERNEL_IMAGE.match(name)
+        if not m:
+            continue
+        rel = m.group(1)
+        if rel.endswith(("-dbg", "-dbgsym")):
+            continue
+        if variante and kernel_variante(rel) == variante and rel not in releases:
+            releases.append(rel)
+    releases.sort(key=functools.cmp_to_key(vergleich), reverse=True)
+    if laufend not in releases:
+        return releases, []
+    grenze = releases.index(laufend) + 2   # laufende + neuere + ein aelterer
+    return releases[:grenze], releases[grenze:]
+
+
+def kernel_aufraeumen(sink: LogSink) -> None:
+    """
+    Entfernt alte Kernel nach dem Patchlauf (Regel: kernel_aufraeum_plan).
+
+    Erst 'apt-get -s purge' simulieren; steht dort ein Remv/Purg fuer ein
+    Paket ausserhalb der Liste, wird abgebrochen. Der Patchlauf bleibt in
+    jedem Fall erfolgreich: jeder Fehler hier kommt nur ins Protokoll.
+    """
+    try:
+        if not kernel_aufraeumen_moeglich():
+            sink.write("Kernel aufraeumen: auf diesem Host nicht moeglich.")
+            return
+        code, out = run(
+            ["dpkg-query", "-W", "-f=${Package} ${Status}\n",
+             "linux-image-*", "linux-modules-*", "linux-modules-extra-*",
+             "linux-headers-*"], timeout=120)
+        installiert = []
+        for zeile in out.splitlines():
+            teile = zeile.split(None, 1)
+            if len(teile) == 2 and teile[1].strip() == "install ok installed":
+                installiert.append(teile[0])
+        laufend = os.uname().release
+        behalten, entfernen = kernel_aufraeum_plan(
+            installiert, laufend, kernel_vergleich)
+        if laufend not in behalten:
+            sink.write(f"Kernel aufraeumen: laufender Kernel {laufend} ist "
+                       f"nicht unter den installierten Kerneln der eigenen "
+                       f"Variante - es wird nichts entfernt.")
+            return
+        sink.write(f"Kernel aufraeumen, Variante "
+                   f"{kernel_variante(laufend)}: behalten "
+                   f"{', '.join(behalten)}.")
+        sink.write("Kernel anderer Varianten bleiben unangetastet.")
+        if not entfernen:
+            sink.write("Kernel aufraeumen: nichts zu entfernen.")
+            return
+        menge = set(installiert)
+        pakete = []
+        for rel in entfernen:
+            for vorsilbe in _KERNEL_BEGLEITER:
+                name = vorsilbe + rel
+                if name in menge and _KERNEL_PAKET.match(name):
+                    pakete.append(name)
+        if not pakete:
+            sink.write("Kernel aufraeumen: keine passenden Pakete gefunden.")
+            return
+        sink.write(f"Kernel aufraeumen: entferne {', '.join(entfernen)}.")
+        scode, sout = run(
+            ["apt-get", "-s", "-o", "Debug::NoLocking=true", "purge"] + pakete,
+            timeout=600)
+        if scode != 0:
+            letzte = " / ".join(sout.strip().splitlines()[-3:])
+            sink.write(f"Kernel aufraeumen abgebrochen: Simulation "
+                       f"fehlgeschlagen (Code {scode}): {letzte}")
+            return
+        fremd = []
+        for zeile in sout.splitlines():
+            teile = zeile.split()
+            if len(teile) >= 2 and teile[0] in ("Remv", "Purg") \
+                    and teile[1] not in pakete:
+                fremd.append(teile[1])
+        if fremd:
+            sink.write("Kernel aufraeumen abgebrochen: die Simulation wuerde "
+                       f"auch entfernen: {', '.join(fremd)}.")
+            return
+        # 'env' statt Shell, damit DEBIAN_FRONTEND ohne sh -c gesetzt wird.
+        pcode = run_streaming(
+            ["env", "DEBIAN_FRONTEND=noninteractive",
+             "apt-get", "-y", "purge"] + pakete,
+            sink, timeout=1800)
+        if pcode == 0:
+            sink.write(f"Kernel aufraeumen: entfernt {', '.join(entfernen)}.")
+        else:
+            sink.write(f"Kernel aufraeumen fehlgeschlagen (Code {pcode}).")
+    except Exception as exc:  # noqa: BLE001
+        sink.write(f"Kernel aufraeumen fehlgeschlagen: {exc}")
+
+
 # Klartext fuer die Oberflaeche und die Auftragsausgabe
 REBOOT_REASON_TEXT = {
     "windows_update": "Windows Update",
@@ -1876,15 +2028,27 @@ def scan_linux() -> list[dict]:
         return scan_zypper()
 
     if mgr == "apt":
-        run(["apt-get", "update", "-qq"], timeout=600)
+        ucode, uout = run(["apt-get", "update", "-qq"], timeout=600)
+        if ucode != 0:
+            # Nur eine Warnung: eine einzelne unerreichbare Quelle (etwa
+            # die Proxmox-Enterprise-Quelle ohne Abo, 401) macht sonst
+            # jeden Scan zum Fehler, obwohl die uebrigen Quellen gelesen
+            # wurden. Massgeblich ist der Code der Simulation unten.
+            log(f"apt-get update meldet Code {ucode}: "
+                f"{' / '.join(uout.strip().splitlines()[-3:])}", err=True)
         # Muss denselben Modus simulieren, den patch_linux spaeter ausfuehrt.
         # Sonst zeigt der Scan Pakete an, die der Patchlauf nicht anfasst.
+        # Ohne Shell und ohne Pipe: mit 'grep' am Ende ging der Code von
+        # apt-get verloren, und ein Fehler sah aus wie "0 Updates".
         verb = apt_upgrade_verb()
         code, out = run(
-            ["sh", "-c",
-             f"apt-get -s -o Debug::NoLocking=true {verb} | grep '^Inst '"],
+            ["apt-get", "-s", "-o", "Debug::NoLocking=true"] + verb.split(),
             timeout=600,
         )
+        if code != 0:
+            letzte = " / ".join(out.strip().splitlines()[-5:])
+            raise RuntimeError(
+                f"apt-Simulation fehlgeschlagen (Code {code}): {letzte}")
         for line in out.splitlines():
             treffer = apt_inst_zeile(line)
             if not treffer:
@@ -2456,6 +2620,10 @@ def handle_job(job: dict):
             sink.write("")
             sink.write("Installation abgeschlossen.", progress="Pruefe Neustartbedarf")
 
+            if (not IS_WINDOWS and ok is True
+                    and params.get("kernel_aufraeumen") is True):
+                kernel_aufraeumen(sink)
+
             reasons = reboot_reasons()
             strong = [r for r in reasons if r not in WEAK_REBOOT_REASONS]
             needs_reboot = bool(strong)
@@ -2632,6 +2800,7 @@ def enroll() -> bool:
         "os_version": platform.platform(),
         "ip_address": local_ip(),
         "agent_version": own_version(),
+        "kernel_aufraeumen_moeglich": kernel_aufraeumen_moeglich(),
     }
     try:
         res = api("POST", "/api/v1/agent/enroll", payload, timeout=60, auth=False)
@@ -3611,6 +3780,7 @@ def main():
                 "os_version": platform.platform(),
                 "ip_address": local_ip(),
                 "agent_version": own_version(),
+                "kernel_aufraeumen_moeglich": kernel_aufraeumen_moeglich(),
                 "reboot_required": bool(
                     set(_hb_reasons := reboot_reasons()) - WEAK_REBOOT_REASONS),
                 "reboot_reasons": _hb_reasons,
