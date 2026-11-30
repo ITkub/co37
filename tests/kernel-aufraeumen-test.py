@@ -209,6 +209,10 @@ check("Ungueltiger Wert: 422", code == 422, code)
 protokoll = call("/api/v1/audit?limit=500", hdr=ADM)[1]
 check("Pruefprotokoll enthaelt kernel_aufraeumen.alle",
       any(e.get("action") == "kernel_aufraeumen.alle" for e in protokoll))
+check("Pruefprotokoll enthaelt die Aenderung am einzelnen Host",
+      any(e.get("action") == "host.kernel_aufraeumen"
+          and NAMEN[1] in (e.get("detail") or "") for e in protokoll),
+      [e for e in protokoll if "kernel" in e.get("action", "")])
 
 # ------------------------------------------------ aufraeumen
 for hid in (a_id, b_id):

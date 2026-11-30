@@ -4535,10 +4535,11 @@ def set_host_order(payload: HostOrder, session: Session = Depends(get_session)):
     return {"ok": True, "count": pos}
 
 
-@app.patch("/api/v1/hosts/{host_id}", response_model=HostRead,
-           dependencies=[Depends(require_admin)])
+@app.patch("/api/v1/hosts/{host_id}", response_model=HostRead)
 def update_host(
-    host_id: Kennung, payload: HostPatch, session: Session = Depends(get_session)
+    host_id: Kennung, payload: HostPatch, request: Request,
+    who: Principal = Depends(require_admin),
+    session: Session = Depends(get_session),
 ):
     host = session.get(Host, host_id)
     if not host:
@@ -4552,6 +4553,12 @@ def update_host(
     # zurueckgesetzt zu werden. Gefunden bei derselben Zeile im Bereichs-Code.
     if host.patch_grace_hours is not None and host.patch_grace_hours < 1:
         host.patch_grace_hours = 4
+    # Nur der Kernel-Schalter wird protokolliert (Spec "Rechte und
+    # Protokoll"), die uebrigen Hostfelder wie bisher nicht.
+    if "kernel_aufraeumen" in payload.model_fields_set:
+        audit(session, who.name, "host.kernel_aufraeumen",
+              f"{host.hostname}: {'an' if host.kernel_aufraeumen else 'aus'}",
+              request)
     session.add(host)
     session.commit()
     session.refresh(host)
