@@ -1372,15 +1372,42 @@ def is_proxmox() -> bool:
 
 def apt_upgrade_verb() -> str:
     """
-    'upgrade' fuer normales Debian, 'dist-upgrade' fuer Proxmox VE.
+    'upgrade --with-new-pkgs' fuer Debian und Ubuntu, 'dist-upgrade' fuer
+    Proxmox VE. Scan und Patchlauf lesen es beide von hier, damit der Scan
+    genau das zeigt, was der Patchlauf anfasst.
 
-    Proxmox verlangt dist-upgrade. Mit upgrade bleiben Kernel und alle
-    Pakete mit geaenderten Abhaengigkeiten zurueckgehalten: der Scan meldet
-    sie weiter, der Patchlauf installiert sie nie. Auf normalem Debian
-    bleibt es bei upgrade - dist-upgrade darf Pakete entfernen, und mit
-    -y geschieht das ohne Rueckfrage.
+    Proxmox verlangt dist-upgrade. Auf Debian und Ubuntu nicht:
+    dist-upgrade darf Pakete entfernen, und mit -y geschieht das ohne
+    Rueckfrage.
+
+    Ein blankes 'upgrade' reicht dort aber auch nicht. Es haelt jedes
+    Paket zurueck, das ein NEUES Paket nachzieht - und genau so kommt ein
+    Kernel-Update: das Metapaket linux-image-amd64 braucht dafuer
+    linux-image-<version>-amd64. Am 2026-11-30 auf einem Debian-13-Server
+    gemessen: Sicherheitsupdate 6.12.94 -> 6.12.118 vorhanden, 'upgrade'
+    meldete "1 nicht aktualisiert", CO-37 zeigte nichts. --with-new-pkgs
+    nimmt neue Abhaengigkeiten mit und entfernt weiterhin nichts (seit
+    apt 1.1).
     """
-    return "dist-upgrade" if is_proxmox() else "upgrade"
+    return "dist-upgrade" if is_proxmox() else "upgrade --with-new-pkgs"
+
+
+# 'Inst name [alte Version] (neue Version Quelle [arch])' bei einem
+# Upgrade, 'Inst name (neue Version Quelle [arch])' bei einer
+# Neuinstallation. Die eckige Klammer fehlt also manchmal.
+_APT_INST = re.compile(r"^Inst (\S+)(?: \[[^\]]*\])? \(([^\s)]+)")
+
+
+def apt_inst_zeile(line: str):
+    """
+    (name, neue Version) aus einer Zeile von 'apt-get -s', sonst None.
+
+    Bis 0.52.2 nahm der Scan das dritte Feld der Zeile - bei einem Upgrade
+    ist das die ALTE Version in eckigen Klammern. Gemeldet wurde damit bei
+    jedem apt-Update die installierte Fassung als neue.
+    """
+    m = _APT_INST.match(line)
+    return (m.group(1), m.group(2)) if m else None
 
 
 # Klartext fuer die Oberflaeche und die Auftragsausgabe
@@ -1859,11 +1886,10 @@ def scan_linux() -> list[dict]:
             timeout=600,
         )
         for line in out.splitlines():
-            parts = line.split()
-            if len(parts) < 3:
+            treffer = apt_inst_zeile(line)
+            if not treffer:
                 continue
-            name = parts[1]
-            new_version = parts[2].strip("()[]")
+            name, new_version = treffer
             is_sec = "security" in line.lower()
             updates.append({
                 "id": name,
