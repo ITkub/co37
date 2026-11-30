@@ -132,7 +132,8 @@ with Session(main.engine) as s:
                approval_state=ApprovalState.approved, status=HostStatus.online,
                last_seen=now, agent_version="0.0.1",  # veraltet
                updates_available=0, security_updates=0, reboot_required=False,
-               checkmk_downtime_all=True, agent_token_hash="y"))
+               checkmk_downtime_all=True, pruefung_fehlgeschlagen=True,
+               agent_token_hash="y"))
     s.add(Host(hostname="neu01", os_type=OSType.windows,
                approval_state=ApprovalState.pending, agent_token_hash="z"))
     s.commit()
@@ -145,6 +146,8 @@ check("12 Updates gesamt", fleet["updates_total"] == 12, fleet["updates_total"])
 check("4 sicherheitsrelevant", fleet["security_total"] == 4, fleet["security_total"])
 check("ein Host braucht Neustart", fleet["reboot_required"] == 1, fleet["reboot_required"])
 check("ein Agent veraltet", fleet["agents_outdated"] == 1, fleet["agents_outdated"])
+check("Flotte zaehlt fehlgeschlagene Pruefungen",
+      fleet["pruefung_fehlgeschlagen"] == 1, fleet.get("pruefung_fehlgeschlagen"))
 check("Lizenz used == freigegebene", d2["license"]["used"] == 2, d2["license"])
 
 web = next((h for h in d2["hosts"] if h["hostname"] == "web01"), None)
@@ -158,6 +161,11 @@ alt = next((h for h in d2["hosts"] if h["hostname"] == "alt01"), None)
 check("checkmk_downtime_all wird ausgegeben", alt is not None and "checkmk_downtime_all" in alt, alt)
 check("alt01 hat checkmk_downtime_all=True", alt and alt["checkmk_downtime_all"] is True, alt)
 check("web01 hat checkmk_downtime_all=False", web and web["checkmk_downtime_all"] is False, web)
+
+check("Host mit fehlgeschlagener Pruefung ist markiert",
+      alt and alt.get("pruefung_fehlgeschlagen") is True, alt)
+check("Host ohne Fehlschlag ist nicht markiert",
+      web and web.get("pruefung_fehlgeschlagen") is False, web)
 
 # ------------------------------------------------ HTTPS-Zwang-Ausnahme
 # Der Local-Check spricht das Backend unverschluesselt ueber Loopback an.

@@ -2287,6 +2287,7 @@ class HostRead(BaseModel):
     # None in der Datenbank ("nie gesetzt") wird hier als aus ausgegeben.
     kernel_aufraeumen: bool = False
     kernel_aufraeumen_moeglich: Optional[bool] = None
+    pruefung_fehlgeschlagen: bool = False
 
     @field_validator("kernel_aufraeumen", mode="before")
     @classmethod
@@ -3612,6 +3613,8 @@ def agent_scan_result(
     # ein separat uebertragener Wert koennte hier stehenbleiben.
     host.updates_require_reboot = will_need_reboot
     host.last_scan = utcnow()
+    # Ein Ergebnis liegt vor: eine fruehere Fehlmeldung ist erledigt.
+    host.pruefung_fehlgeschlagen = False
     session.add(host)
     session.commit()
     # 'truncated' sagt dem Agenten, dass nicht alles angekommen ist -
@@ -3889,6 +3892,15 @@ async def agent_report(
 
     if payload.reboot_required is not None:
         host.reboot_required = payload.reboot_required
+        session.add(host)
+
+    # Eine fehlgeschlagene Pruefung am Host vermerken. Nur Scan-Auftraege:
+    # ein gescheiterter Patch sagt nichts darueber, ob der Bestand stimmt.
+    # Zurueck setzt nur /agent/scan-result. Eine doppelte Meldung kommt
+    # nicht bis hierher (Dublettenpruefung oben), und das Setzen waere
+    # ohnehin idempotent.
+    if job.job_type == JobType.scan and payload.state == JobState.failed:
+        host.pruefung_fehlgeschlagen = True
         session.add(host)
 
     # Patch-Lauf, der in einen Neustart muendet: Nachschlag vormerken.
@@ -7442,6 +7454,7 @@ def monitoring(request: Request, x_monitor_token: str = Header(default="")):
             "updates_available": h.updates_available or 0,
             "security_updates": h.security_updates or 0,
             "reboot_required": bool(h.reboot_required),
+            "pruefung_fehlgeschlagen": bool(h.pruefung_fehlgeschlagen),
             "agent_version": h.agent_version or "",
             "outdated": bool(h.agent_version and cur_agent
                              and h.agent_version != cur_agent),
@@ -7465,6 +7478,8 @@ def monitoring(request: Request, x_monitor_token: str = Header(default="")):
                 "updates_total": sum(h.updates_available or 0 for h in approved),
                 "security_total": sum(h.security_updates or 0 for h in approved),
                 "reboot_required": len(reboot_hosts),
+                "pruefung_fehlgeschlagen": sum(
+                    1 for h in approved if h.pruefung_fehlgeschlagen),
                 "agents_outdated": len(outdated),
             },
             "license": {

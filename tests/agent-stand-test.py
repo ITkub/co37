@@ -133,9 +133,9 @@ SPALTEN = ("hostname, status, agent_token_hash, created_at, tags, "
            "updates_require_reboot, downtime_minutes, checkmk_downtime_all, "
            "auto_reboot, patch_enabled, patch_auto_reboot, "
            "patch_grace_hours, patch_followup_left, sort_order, "
-           "approval_state, last_seen_secure")
+           "approval_state, last_seen_secure, pruefung_fehlgeschlagen")
 WERTE = ("'bestand','ok','h','2026-01-01 00:00:00','[]','[]','[]','[]',NULL,"
-         "0,0,0,0,30,0,0,0,0,4,0,1,'approved',0")
+         "0,0,0,0,30,0,0,0,0,4,0,1,'approved',0,0")
 
 conn = sqlite3.connect(DB2)
 ddl = [r[0] for r in conn.execute(

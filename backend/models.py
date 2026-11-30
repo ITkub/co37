@@ -136,6 +136,11 @@ class Host(SQLModel, table=True):
     # Vom Agenten gemeldet: kann er auf diesem Host aufraeumen? None =
     # noch nie gemeldet (aelterer Agent, Windows).
     kernel_aufraeumen_moeglich: Optional[bool] = Field(default=None)
+    # Die letzte Pruefung (Scan-Auftrag) ist fehlgeschlagen. Der Wert in
+    # updates_available stammt dann noch von einer frueheren Pruefung und
+    # sagt nichts ueber den jetzigen Stand. Zurueck auf False geht es nur
+    # mit einem neuen Pruefergebnis.
+    pruefung_fehlgeschlagen: bool = Field(default=False)
     updates_available: int = Field(default=0)
     security_updates: int = Field(default=0)
     reboot_required: bool = Field(default=False)

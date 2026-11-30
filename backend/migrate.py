@@ -136,6 +136,9 @@ logger = logging.getLogger(__name__)
 #    nie gemeldet" (aelterer Agent, Windows). Ein DEFAULT 0 haette das
 #    verwischt und jeden bestehenden Host als bewusst ausgeschaltet
 #    markiert.
+#    Dazu host.pruefung_fehlgeschlagen (BOOLEAN DEFAULT 0): die letzte
+#    Pruefung ist fehlgeschlagen, die Zahl der Updates ist dann veraltet.
+#    Hier ist DEFAULT 0 richtig - "nicht fehlgeschlagen" ist der Normalfall.
 #    Ein Rueckschritt auf 26 ist unkritisch: die aeltere Fassung kennt die
 #    Spalten nicht und schreibt sie nie; sie bleiben stehen.
 SCHEMA_VERSION = 27
@@ -155,6 +158,7 @@ EXPECTED_COLUMNS = {
         "last_boot": "DATETIME",
         "kernel_aufraeumen": "BOOLEAN",
         "kernel_aufraeumen_moeglich": "BOOLEAN",
+        "pruefung_fehlgeschlagen": "BOOLEAN DEFAULT 0",
         "approval_state": "VARCHAR DEFAULT 'approved'",
         "enrolled_at": "DATETIME",
         "enrolled_from_ip": "VARCHAR",
