@@ -856,5 +856,107 @@ finally:
 check("auf Tumbleweed wird nicht gepatcht",
       _ergebnis is False and not _aufrufe, str(_aufrufe))
 
+
+# ======================================================================
+# apt: neue Pakete und Versionen
+# ======================================================================
+print()
+print("--- apt: neue Pakete und Versionen ---")
+# Befund vom 2026-11-30 auf einem Debian-13-Server: 'apt-get upgrade'
+# haelt linux-image-amd64 zurueck, weil das neue Metapaket ein NEUES
+# Paket braucht. Kernel-Updates erschienen damit nie. Die beiden Zeilen
+# sind die echte Ausgabe von 'apt-get -s upgrade --with-new-pkgs' dort.
+APT_NEU = ("Inst linux-image-6.12.118+deb13-amd64 (6.12.118-1 "
+           "Debian-Security:13/stable-security [amd64])")
+APT_UPG = ("Inst linux-image-amd64 [6.12.94-1] (6.12.118-1 "
+           "Debian-Security:13/stable-security [amd64])")
+
+_zeile = getattr(agent, "apt_inst_zeile", None)
+check("apt_inst_zeile gibt es", callable(_zeile))
+if callable(_zeile):
+    # Vorher meldete der Scan das dritte Feld, also [6.12.94-1] - die
+    # ALTE Version - als neue.
+    check("Upgrade-Zeile: neue Version aus runden Klammern",
+          _zeile(APT_UPG) == ("linux-image-amd64", "6.12.118-1"),
+          _zeile(APT_UPG))
+    check("Neuinstallation: Version ohne eckige Klammer",
+          _zeile(APT_NEU) == ("linux-image-6.12.118+deb13-amd64",
+                              "6.12.118-1"), _zeile(APT_NEU))
+    check("Zusatz am Ende stoert nicht",
+          _zeile(APT_UPG + " []") == ("linux-image-amd64", "6.12.118-1"),
+          _zeile(APT_UPG + " []"))
+    check("Conf-Zeile ist keine Inst-Zeile",
+          _zeile(APT_UPG.replace("Inst", "Conf", 1)) is None)
+    check("Leerzeile ist keine Inst-Zeile", _zeile("") is None)
+
+_apt_echt = (agent.is_proxmox, agent.paketmanager, agent.run,
+             agent.run_streaming)
+_apt_aufrufe = []
+
+
+def _apt_run(cmd, timeout=None, **kw):
+    _apt_aufrufe.append(list(cmd))
+    if cmd[:2] == ["sh", "-c"]:
+        return 0, APT_NEU + "\n" + APT_UPG + "\n"
+    return 0, ""
+
+
+def _apt_lauf(proxmox):
+    """Verb, Scan und Patchlauf auf einer vorgetaeuschten apt-Anlage."""
+    _apt_aufrufe.clear()
+    _gestreamt = []
+
+    def _strom(cmd, sink, timeout=7200, progress_prefix=None):
+        _gestreamt.append(list(cmd))
+        return 0
+
+    agent.is_proxmox = lambda: proxmox
+    agent.paketmanager = lambda: "apt"
+    agent.run = _apt_run
+    agent.run_streaming = _strom
+    try:
+        verb = agent.apt_upgrade_verb()
+        scan = agent.scan_linux()
+        agent.patch_linux(_Sink())
+    finally:
+        (agent.is_proxmox, agent.paketmanager, agent.run,
+         agent.run_streaming) = _apt_echt
+    sim = [c[2] for c in _apt_aufrufe if c[:2] == ["sh", "-c"]]
+    inst = [c[2] for c in _gestreamt
+            if c[:2] == ["sh", "-c"] and "apt-get -y" in c[2]]
+    return verb, scan, sim, inst
+
+
+_verb, _scan, _sim, _inst = _apt_lauf(proxmox=False)
+check("Debian: Verb ist upgrade --with-new-pkgs",
+      _verb == "upgrade --with-new-pkgs", _verb)
+check("Debian: Scan simuliert upgrade --with-new-pkgs",
+      len(_sim) == 1 and "upgrade --with-new-pkgs" in _sim[0], _sim)
+check("Debian: Patchlauf installiert mit upgrade --with-new-pkgs",
+      len(_inst) == 1 and _inst[0].endswith("upgrade --with-new-pkgs"),
+      _inst)
+check("Debian: nirgends dist-upgrade",
+      not any("dist-upgrade" in c for c in _sim + _inst), _sim + _inst)
+check("Debian: Scan meldet beide Kernelpakete",
+      sorted(u["id"] for u in _scan)
+      == ["linux-image-6.12.118+deb13-amd64", "linux-image-amd64"],
+      [u["id"] for u in _scan])
+check("Debian: beide mit der neuen Version",
+      all(u["new_version"] == "6.12.118-1" for u in _scan),
+      [u["new_version"] for u in _scan])
+check("Debian: beide als Sicherheitsupdate",
+      _scan and all(u["is_security"] for u in _scan))
+check("Debian: beide verlangen einen Neustart",
+      _scan and all(u["requires_reboot"] for u in _scan))
+
+_verb, _scan, _sim, _inst = _apt_lauf(proxmox=True)
+check("Proxmox: Verb bleibt dist-upgrade", _verb == "dist-upgrade", _verb)
+check("Proxmox: Scan und Patchlauf mit dist-upgrade",
+      len(_sim) == 1 and _sim[0].count("dist-upgrade") == 1
+      and len(_inst) == 1 and _inst[0].endswith("dist-upgrade"),
+      _sim + _inst)
+check("Proxmox: kein --with-new-pkgs",
+      not any("--with-new-pkgs" in c for c in _sim + _inst), _sim + _inst)
+
 print(f"\nFehler: {fails}")
 raise SystemExit(1 if fails else 0)
