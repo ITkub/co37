@@ -248,6 +248,7 @@ REIHEN=(
   "offline-auftraege $PY tests/offline-auftraege-test.py"
   "area            $PY tests/area-test.py"
   "host-patch      $PY tests/host-patch-test.py"
+  "kernel-aufraeumen $PY tests/kernel-aufraeumen-test.py"
   "eingaben        $PY tests/eingaben-test.py"
   "frontend        node tests/frontend-test.js PORT SESSION frontend/index.html"
   "jobstille       $PY tests/jobstille-test.py"

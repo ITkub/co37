@@ -30,7 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field as PydField, PlainSerializer
+from pydantic import BaseModel, Field as PydField, PlainSerializer, field_validator
 from typing_extensions import Annotated
 from sqlalchemy import delete, event, func, or_
 from sqlalchemy.exc import IntegrityError
@@ -2196,6 +2196,7 @@ class HostPatch(BaseModel):
     patch_time: Optional[Text] = None
     patch_auto_reboot: Optional[bool] = None
     patch_grace_hours: Optional[MengeFeld] = None
+    kernel_aufraeumen: Optional[bool] = None
 
 
 class HostOrder(BaseModel):
@@ -2283,6 +2284,15 @@ class HostRead(BaseModel):
     patch_time: Optional[str] = None
     patch_auto_reboot: bool = False
     patch_grace_hours: int = 4
+    # None in der Datenbank ("nie gesetzt") wird hier als aus ausgegeben.
+    kernel_aufraeumen: bool = False
+    kernel_aufraeumen_moeglich: Optional[bool] = None
+
+    @field_validator("kernel_aufraeumen", mode="before")
+    @classmethod
+    def _kernel_nie_gesetzt_ist_aus(cls, wert):
+        return bool(wert)
+
     last_patch_run: Optional[UtcDT] = None
     next_patch_run: Optional[UtcDT] = None
     patch_followup_left: int = 0
@@ -2535,6 +2545,9 @@ class AgentHeartbeat(BaseModel):
     # Updates und keinen ausstehenden Neustart mehr. Der Typ wird deshalb
     # erst in bundled_sauber() geprueft, zusammen mit allem anderen.
     bundled: Any = None
+    # Kann der Agent auf diesem Host alte Kernel aufraeumen? Aeltere
+    # Agents und Windows senden das Feld nicht.
+    kernel_aufraeumen_moeglich: Optional[bool] = None
 
 
 # ----------------------------------------------------------------------
@@ -3419,6 +3432,17 @@ def agent_heartbeat(
     host.reboot_reasons = kurze_gruende(payload.reboot_reasons)
     host.status = HostStatus.online
     host.last_seen = utcnow()
+
+    # Faehigkeit zum Kernel-Aufraeumen. Fehlt das Feld (aelterer Agent),
+    # bleibt der gespeicherte Wert stehen - ein Agent, der nichts meldet,
+    # widerruft nichts. Die Vorgabe gilt nur, solange der Schalter nie
+    # gesetzt wurde (None): ein Host, den jemand bewusst ausgeschaltet
+    # hat, wird beim Wiederkehren der Faehigkeit nicht wieder eingeschaltet.
+    if payload.kernel_aufraeumen_moeglich is not None:
+        host.kernel_aufraeumen_moeglich = payload.kernel_aufraeumen_moeglich
+        if payload.kernel_aufraeumen_moeglich and host.kernel_aufraeumen is None:
+            host.kernel_aufraeumen = (
+                _setting(session, "kernel_aufraeumen_vorgabe", "false") == "true")
     session.add(host)
 
     if host.approval_state == ApprovalState.approved:
@@ -3509,7 +3533,14 @@ def agent_heartbeat(
         job.delivered += 1
         job.last_delivered_at = now
         session.add(job)
-        out.append({"id": job.id, "type": job.job_type.value, "params": job.params or {}})
+        # Eine KOPIE: der Schalter gilt zum Zeitpunkt der Auslieferung und
+        # darf nicht in job.params landen, sonst bliebe der Wert von damals
+        # bei einer Wiederzustellung stehen.
+        params = dict(job.params or {})
+        if job.job_type == JobType.patch:
+            params["kernel_aufraeumen"] = bool(
+                host.kernel_aufraeumen and host.kernel_aufraeumen_moeglich)
+        out.append({"id": job.id, "type": job.job_type.value, "params": params})
 
     # Solange Auftraege anstehen, haeufiger nachfragen. Ein Auftrag zieht
     # meist weitere nach (Patch -> Nachlauf-Scan -> Neustart).
@@ -4382,6 +4413,55 @@ def set_rollout(payload: RollConfig, session: Session = Depends(get_session)):
         _set(session, "agent_pilot_host", str(payload.pilot_host_id or ""))
     session.commit()
     return get_rollout(session)
+
+
+class KernelAufraeumenSchalter(BaseModel):
+    an: bool
+
+
+def kernel_aufraeumen_stand(session: Session) -> dict:
+    # "faehig" sind freigegebene Hosts, deren Agent gemeldet hat, dass er
+    # aufraeumen kann. Ohne faehigen Host ist "an" false, nicht true.
+    faehige = [
+        h for h in session.exec(
+            select(Host).where(Host.approval_state == ApprovalState.approved)
+            .order_by(Host.hostname)
+        ).all() if h.kernel_aufraeumen_moeglich is True
+    ]
+    aus = [h.hostname for h in faehige if h.kernel_aufraeumen is not True]
+    return {
+        "an": bool(faehige) and not aus,
+        "faehig": len(faehige),
+        "eingeschaltet": len(faehige) - len(aus),
+        "aus": aus,
+        "vorgabe": _setting(session, "kernel_aufraeumen_vorgabe", "false") == "true",
+    }
+
+
+@app.get("/api/v1/kernel-aufraeumen", dependencies=[Depends(require_admin)])
+def get_kernel_aufraeumen(session: Session = Depends(get_session)):
+    return kernel_aufraeumen_stand(session)
+
+
+@app.post("/api/v1/kernel-aufraeumen")
+def set_kernel_aufraeumen(payload: KernelAufraeumenSchalter, request: Request,
+                          who: Principal = Depends(require_admin),
+                          session: Session = Depends(get_session)):
+    # Schaltet alle faehigen Hosts und merkt sich den Wert als Vorgabe fuer
+    # Hosts, die erst spaeter faehig melden.
+    anzahl = 0
+    for h in session.exec(
+        select(Host).where(Host.approval_state == ApprovalState.approved)
+    ).all():
+        if h.kernel_aufraeumen_moeglich is True:
+            h.kernel_aufraeumen = payload.an
+            session.add(h)
+            anzahl += 1
+    _set(session, "kernel_aufraeumen_vorgabe", "true" if payload.an else "false")
+    audit(session, who.name, "kernel_aufraeumen.alle",
+          f"{'an' if payload.an else 'aus'} fuer {anzahl} Host(s)", request)
+    session.commit()
+    return kernel_aufraeumen_stand(session)
 
 
 @app.post("/api/v1/agent-rollout/start", dependencies=[Depends(require_admin)])

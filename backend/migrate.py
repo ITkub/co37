@@ -128,7 +128,17 @@ logger = logging.getLogger(__name__)
 #    die Spalte nicht und schreibt sie nie; sie bleibt stehen. Beim
 #    spaeteren Wiederaufstieg steht dort ein veralteter Wert, der genau
 #    einen Scan je Host ausloest.
-SCHEMA_VERSION = 26
+# 27: host.kernel_aufraeumen und host.kernel_aufraeumen_moeglich - der
+#    Schalter "alte Kernel nach dem Patchen aufraeumen" und die Meldung
+#    des Agenten, ob er es auf diesem Host kann. Beide ohne DEFAULT: NULL
+#    heisst bei kernel_aufraeumen "nie gesetzt" - erst dann greift beim
+#    ersten Melden der Faehigkeit die Vorgabe -, bei ..._moeglich "noch
+#    nie gemeldet" (aelterer Agent, Windows). Ein DEFAULT 0 haette das
+#    verwischt und jeden bestehenden Host als bewusst ausgeschaltet
+#    markiert.
+#    Ein Rueckschritt auf 26 ist unkritisch: die aeltere Fassung kennt die
+#    Spalten nicht und schreibt sie nie; sie bleiben stehen.
+SCHEMA_VERSION = 27
 
 # Spalten, die es in 0.4.0 gibt. Fehlen sie, werden sie ergaenzt.
 EXPECTED_COLUMNS = {
@@ -143,6 +153,8 @@ EXPECTED_COLUMNS = {
         "updates_require_reboot": "BOOLEAN DEFAULT 0",
         "last_seen_secure": "BOOLEAN DEFAULT 0",
         "last_boot": "DATETIME",
+        "kernel_aufraeumen": "BOOLEAN",
+        "kernel_aufraeumen_moeglich": "BOOLEAN",
         "approval_state": "VARCHAR DEFAULT 'approved'",
         "enrolled_at": "DATETIME",
         "enrolled_from_ip": "VARCHAR",
