@@ -3280,9 +3280,44 @@ def install_holen() -> tuple[dict, bytes]:
     return daten, msi
 
 
+# Uninstall-Eintraege des Agenten. Das MSI heisst "CO-37 Agent"
+# (packaging/build_msi.py, Product Name); gesucht wird in beiden Zweigen,
+# damit auch ein 32-Bit-Eintrag gefunden wird.
+_MSI_FASSUNGEN_PS = (
+    "$z = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n"
+    "       'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')\n"
+    "$v = @(Get-ItemProperty -Path $z -ErrorAction SilentlyContinue |\n"
+    "  Where-Object { $_.DisplayName -eq 'CO-37 Agent' } |\n"
+    "  ForEach-Object { [string]$_.DisplayVersion })\n"
+    "ConvertTo-Json -Compress -InputObject $v\n")
+
+
+def installierte_msi_fassungen() -> Optional[list]:
+    """
+    Fassungen aller installierten CO-37-Agent-Produkte laut Registry,
+    aufsteigend sortiert. None heisst: nicht lesbar oder Unfug - dann
+    entscheidet der Rueckfall. Mehr als ein Eintrag bedeutet zwei Produkte
+    (gleiche Fassung mit anderem ProductCode, K1).
+    """
+    code, out = powershell(_MSI_FASSUNGEN_PS, timeout=60)
+    zeile = next((z.strip() for z in reversed(out.splitlines())
+                  if z.strip().startswith("[")), "")
+    if code != 0 or not zeile:
+        return None
+    try:
+        werte = json.loads(zeile)
+    except ValueError:
+        return None
+    if not isinstance(werte, list) \
+            or not all(isinstance(w, str) and _IW_VERSION.fullmatch(w) for w in werte):
+        return None
+    return sorted(werte, key=_fassung)
+
+
 def installierte_paketversion(wurzel: Optional[Path] = None) -> Optional[str]:
     """
-    Die Fassung des installierten MSI - aus laufzeit.json, NICHT aus
+    Die Fassung des installierten MSI - aus der Registry (Uninstall-Eintrag,
+    K1), sonst aus laufzeit.json; NICHT aus
     AGENT_VERSION. Nach einer Selbstaktualisierung traegt agent.py schon
     die neue Nummer, das MSI darunter noch die alte (am 2026-11-28 auf dem
     Testhost: agent.py 0.51.7, MSI 0.51.2). Ein Vergleich gegen
@@ -3290,7 +3325,11 @@ def installierte_paketversion(wurzel: Optional[Path] = None) -> Optional[str]:
     Paket fremder ProductVersion versuchen.
 
     None heisst unbekannt (laufzeit.json gibt es erst seit 0.51.3).
+    Bei zwei Eintraegen gilt die hoehere Fassung.
     """
+    fassungen = installierte_msi_fassungen()
+    if fassungen:
+        return fassungen[-1]
     wurzel = Path(wurzel) if wurzel else Path(__file__).resolve().parent
     try:
         roh = json.loads((wurzel / LAUFZEIT_LISTE).read_text(encoding="utf-8"))
@@ -3305,14 +3344,23 @@ def _fassung(text: str) -> tuple:
 
 
 def install_art(erklaerung: dict, installiert: Optional[str],
-                stand: Optional[dict], laufzeit: Optional[dict]) -> str:
+                stand: Optional[dict], laufzeit: Optional[dict],
+                agent_version: str = AGENT_VERSION) -> str:
     """
     upgrade (hoehere Version), reparatur (gleiche Version, Stand weicht ab)
     oder aktuell (nichts zu tun - Schutz gegen Schleifen). Eine niedrigere
     Version als die installierte ist ValueError: auch ein echt signiertes
     altes Paket wird nicht eingespielt.
+
+    Ebenso ein Paket, das aelter ist als der laufende Agent (K4): das MSI
+    bringt agent.py in seiner eigenen Fassung mit, und nach einer
+    Selbstaktualisierung ist agent.py weiter als das MSI darunter.
     """
     neu = erklaerung["version"]
+    if _IW_VERSION.fullmatch(agent_version or "") \
+            and _fassung(neu) < _fassung(agent_version):
+        raise ValueError(f"Paket {neu} ist aelter als der laufende Agent "
+                         f"{agent_version}")
     if installiert is None or _fassung(neu) > _fassung(installiert):
         return "upgrade"
     if _fassung(neu) < _fassung(installiert):
@@ -3651,7 +3699,13 @@ def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
         # ist pruefbar, eine Neustartmarke waere falsch.
         stand = bundled_stand() or {}
         laufzeit = laufzeit_pruefen() or {}
-        if (stand.get("python") == auftrag.get("python")
+        fassungen = installierte_msi_fassungen()
+        if fassungen is not None and fassungen != [auftrag.get("version")]:
+            # Registry lesbar, aber nicht genau ein Produkt in der Fassung
+            # des Auftrags: alte Fassung geblieben oder zwei Produkte (K1).
+            fehler = (f"Registry meldet {', '.join(fassungen) or 'kein Produkt'} "
+                      f"statt {auftrag.get('version')}. Ende des Protokolls:\n{ende}")
+        elif (stand.get("python") == auftrag.get("python")
                 and stand.get("packages") == auftrag.get("pakete")
                 and laufzeit.get("zustand") == "ok"):
             status = "done"

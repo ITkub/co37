@@ -1529,9 +1529,9 @@ LZ_OK = {"zustand": "ok"}
 ERK = ag.lies_erklaerung_agent(erk_ag)
 
 
-def art(installiert, stand=STAND_OK, laufzeit=LZ_OK):
+def art(installiert, stand=STAND_OK, laufzeit=LZ_OK, agent="0.52.0"):
     try:
-        return ag.install_art(ERK, installiert, stand, laufzeit)
+        return ag.install_art(ERK, installiert, stand, laufzeit, agent)
     except ValueError as exc:
         return f"ValueError:{exc}"
 
@@ -1551,6 +1551,17 @@ check("gleiche Version, Laufzeit unpruefbar: reparatur",
 check("niedrigere Version: abgelehnt", art("0.52.1").startswith("ValueError"),
       art("0.52.1"))
 check("laufzeit.json fehlt (Version unbekannt): upgrade", art(None) == "upgrade")
+# K4: das MSI bringt agent.py in seiner eigenen Fassung mit. Ist der
+# laufende Agent per Selbstaktualisierung schon weiter, waere jede
+# Installation ein Rueckschritt von agent.py.
+check("Paket aelter als der laufende Agent: abgelehnt",
+      art("0.51.7", agent="0.52.3").startswith("ValueError")
+      and "Agent" in art("0.51.7", agent="0.52.3"), art("0.51.7", agent="0.52.3"))
+check("Paket gleich dem laufenden Agenten: nicht abgelehnt",
+      art("0.51.7", agent="0.52.0") == "upgrade")
+check("ohne Angabe gilt AGENT_VERSION",
+      "agent_version: str = AGENT_VERSION" in
+      (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8"))
 
 # Die installierte Paketversion kommt aus laufzeit.json, nicht aus agent.py
 (ag_ordner / "laufzeit.json").write_text(_json.dumps(
@@ -1566,6 +1577,45 @@ check("installierte_paketversion mit Unfug: None",
 (ag_ordner / "laufzeit.json").unlink()
 check("installierte_paketversion ohne Datei: None",
       ag.installierte_paketversion(ag_ordner) is None)
+
+# K1: massgeblich ist der Uninstall-Eintrag in der Registry
+_ps_alt = ag.powershell
+
+
+def ps_registry(antwort, code=0):
+    skripte = []
+
+    def powershell(script, timeout=3600):
+        skripte.append(script)
+        return code, antwort
+    ag.powershell = powershell
+    return skripte
+
+
+(ag_ordner / "laufzeit.json").write_text(_json.dumps(
+    {"version": "0.51.2", "dateien": {}}), encoding="utf-8")
+_sk = ps_registry('Vorspann\n["0.52.5"]')
+check("Registry nennt 0.52.5: diese Fassung, nicht laufzeit.json",
+      ag.installierte_paketversion(ag_ordner) == "0.52.5",
+      ag.installierte_paketversion(ag_ordner))
+check("... gesucht wird der Eintrag CO-37 Agent in beiden Uninstall-Zweigen",
+      "'CO-37 Agent'" in _sk[0] and "WOW6432Node" in _sk[0], _sk[0][:300])
+ps_registry('[]')
+check("kein Eintrag in der Registry: Rueckfall auf laufzeit.json",
+      ag.installierte_paketversion(ag_ordner) == "0.51.2")
+ps_registry('Zugriff verweigert', code=1)
+check("Registry nicht lesbar: Rueckfall auf laufzeit.json",
+      ag.installierte_paketversion(ag_ordner) == "0.51.2")
+ps_registry('["0.52.4", "0.52.5"]')
+check("zwei Eintraege: die hoehere Fassung",
+      ag.installierte_paketversion(ag_ordner) == "0.52.5")
+check("installierte_msi_fassungen liefert beide",
+      ag.installierte_msi_fassungen() == ["0.52.4", "0.52.5"])
+ps_registry('["../x"]')
+check("Unfug in der Registry: Rueckfall",
+      ag.installierte_paketversion(ag_ordner) == "0.51.2")
+(ag_ordner / "laufzeit.json").unlink()
+ag.powershell = _ps_alt
 
 check("Reparaturhinweis im Agenten empfiehlt kein /fa mehr",
       "msiexec /fa" not in (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8")
@@ -1919,6 +1969,19 @@ ag.boot_time = lambda: 2000.0
 check("nach einem Neustart: kein Grund, Marke entfernt",
       ag.install_neustart_grund(ziel_ag) is None
       and not (ziel_ag / "neustart-ausstehend.json").exists())
+
+# K1: nach 0 muss die Registry genau die Fassung des Auftrags nennen
+_ps_alt2 = ag.powershell
+for _antwort, _soll, _text in (('["0.52.0"]', "done", "genau die Auftragsfassung"),
+                               ('["0.51.2"]', "failed", "alte Fassung"),
+                               ('["0.52.0", "0.51.2"]', "failed", "zwei Produkte")):
+    ag.powershell = _ps_alt2
+    neu_starten()
+    aufgabe(ag, "Ready", 0)
+    ps_registry(_antwort)
+    b = ag.installation_abschliessen(ziel_ag) or {}
+    check(f"nach 0, Registry {_text}: {_soll}", b.get("state") == _soll, b)
+ag.powershell = _ps_alt2
 
 # K2: unlesbare Startzeit - die Marke verfaellt nach 7 Tagen
 (ziel_ag / "neustart-ausstehend.json").write_text(_json.dumps({"boot": 1000.0}))
