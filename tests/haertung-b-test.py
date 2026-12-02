@@ -158,6 +158,42 @@ check("aufgebrauchtes Token wird abgelehnt und geloescht",
 check("unbekanntes Token: False", abruf("gibt-es-nicht") is False)
 check("leeres Token: False", abruf("") is False)
 
+
+# ------------------------------------------------------------- apt purge
+print("--- deb: purge laesst backend.env stehen ---")
+import subprocess  # noqa: E402
+sys.path.insert(0, str(WURZEL / "packaging"))
+import build_deb  # noqa: E402
+
+
+def postrm(ordner, aufruf):
+    skript = build_deb.POSTRM.replace("/etc/co37", str(ordner))
+    return subprocess.run(["sh", "-c", skript, "postrm", aufruf],
+                          capture_output=True, text=True)
+
+
+geteilt = TMP / "etc-geteilt"
+geteilt.mkdir()
+(geteilt / "agent.conf").write_text("token=x\n")
+(geteilt / "backend.env").write_text("CO37_SECRET_KEY=x\n")
+r = postrm(geteilt, "purge")
+check("purge laeuft durch", r.returncode == 0, r.stderr)
+check("purge loescht agent.conf", not (geteilt / "agent.conf").exists())
+check("purge laesst backend.env stehen", (geteilt / "backend.env").exists())
+
+allein = TMP / "etc-allein"
+allein.mkdir()
+(allein / "agent.conf").write_text("token=x\n")
+r = postrm(allein, "purge")
+check("nur Agent: Ordner ist danach weg", r.returncode == 0 and not allein.exists(),
+      r.stderr)
+
+bleibt = TMP / "etc-remove"
+bleibt.mkdir()
+(bleibt / "agent.conf").write_text("token=x\n")
+r = postrm(bleibt, "remove")
+check("remove loescht nichts", r.returncode == 0 and (bleibt / "agent.conf").exists())
+
 print()
 print("Alles gruen." if not fails else f"{fails} Fehler.")
 sys.exit(1 if fails else 0)
