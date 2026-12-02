@@ -140,6 +140,37 @@ Ab Checkmk 2.4 existiert **kein** Benutzer `automation` mehr von Haus aus.
 sofort geprüft; das Secret wird nur bei Erfolg gespeichert, verschlüsselt, und
 ist danach nicht mehr abrufbar.
 
+**„TLS-Zertifikat prüfen“ bleibt an.** Ohne die Prüfung geht das
+Automation-Secret an eine Gegenstelle, deren Echtheit niemand geprüft hat —
+wer sich im Netz dazwischen setzt, bekommt es im Klartext. Der häufigste
+Grund, den Haken abzuschalten, ist die Fehlermeldung bei einer
+**IP-Adresse** in der URL: ein Zertifikat wird auf einen Namen ausgestellt,
+nicht auf eine Adresse, sofern es die Adresse nicht ausdrücklich führt.
+Die Lösung ist der Name: Checkmk unter seinem DNS-Namen eintragen
+(`https://checkmk.example.lan/…` statt `https://192.168.x.y/…`) und auf
+dem Checkmk-Server ein Zertifikat für genau diesen Namen hinterlegen, aus
+der eigenen internen CA oder von einer öffentlichen. Die Prüfung
+abzuschalten behebt die Fehlermeldung, nicht die Ursache.
+
+Ein Zertifikat einer öffentlichen CA kennt CO-37 von selbst. **Bei einer
+internen CA** reicht es nicht, sie in den Zertifikatsspeicher des Systems
+aufzunehmen: das Backend prüft mit dem mitgelieferten `certifi`-Bündel.
+Dafür die CA ins System aufnehmen und das Systembündel in
+`/etc/co37/backend.env` nennen, als root auf dem CO-37-Server:
+
+```
+cp interne-ca.crt /usr/local/share/ca-certificates/ && update-ca-certificates
+```
+```
+echo 'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' >> /etc/co37/backend.env
+```
+```
+systemctl restart co37-backend
+```
+
+Das Systembündel enthält die öffentlichen CAs weiterhin; der Bezug von
+Updates über GitHub prüft damit unverändert.
+
 ### 2.4 Ohne Checkmk oder Checkmk trennen
 
 Solange kein Checkmk angebunden ist, blendet die Oberfläche alles aus, was nur
