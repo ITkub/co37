@@ -246,6 +246,20 @@ call(f"/api/v1/hosts/{d_id}/approve", {}, hdr=ADM)
 check("Globales An erreicht den wartenden Host (nach Freigabe an)",
       host(d_id).get("kernel_aufraeumen") is True, host(d_id).get("kernel_aufraeumen"))
 
+# 0.54.0: die Rueckfrage bei "alle an" nennt auch wartende Hosts, die
+# einzeln aus sind - der Sammelschalter schaltet sie mit.
+e_id, e_kopf = wartender_host("KERNEL-E-01")
+heartbeat("KERNEL-E-01", e_kopf, kernel_aufraeumen_moeglich=True)
+code, _ = call(f"/api/v1/hosts/{e_id}", {"kernel_aufraeumen": False}, method="PATCH", hdr=ADM)
+code, s_e = call("/api/v1/kernel-aufraeumen", hdr=ADM)
+check("Stand nennt den wartenden, ausgeschalteten Host unter aus_wartend",
+      code == 200 and s_e.get("aus_wartend") == ["KERNEL-E-01"], (code, s_e))
+check("aus nennt ihn nicht (zaehlt nur freigegebene)",
+      "KERNEL-E-01" not in (s_e.get("aus") or []), s_e)
+call(f"/api/v1/hosts/{e_id}", {"kernel_aufraeumen": True}, method="PATCH", hdr=ADM)
+code, s_e = call("/api/v1/kernel-aufraeumen", hdr=ADM)
+check("wieder an: aus_wartend leer", s_e.get("aus_wartend") == [], s_e)
+
 # ------------------------------------------------ Protokoll nur bei Aenderung
 def kernel_eintraege(name):
     return [e for e in call("/api/v1/audit?limit=500", hdr=ADM)[1]
@@ -261,10 +275,22 @@ check("Unveraenderter Wert: kein neuer Protokolleintrag",
       (vorher, len(kernel_eintraege(NAMEN[0]))))
 call(f"/api/v1/hosts/{a_id}", {"kernel_aufraeumen": not aktuell}, method="PATCH", hdr=ADM)
 nachher = kernel_eintraege(NAMEN[0])
+# Das Protokoll kommt neueste zuerst. Gemessen wird der NEUESTE Eintrag -
+# "irgendeiner sagt an" waere auch mit vertauschtem Text gruen, weil
+# frueheres Umschalten beide Woerter schon hinterlassen hat (Mutation M3).
 check("Geaenderter Wert: genau ein neuer Eintrag mit an/aus",
       len(nachher) == vorher + 1
-      and any((": an" if not aktuell else ": aus") in (e.get("detail") or "")
-              for e in nachher), [e.get("detail") for e in nachher])
+      and (nachher[0].get("detail") or "").endswith(": an" if not aktuell else ": aus"),
+      [e.get("detail") for e in nachher])
+
+# Sammelschalter: der neueste Eintrag nennt den geschalteten Wert (M4).
+for _wert in (False, True):
+    call("/api/v1/kernel-aufraeumen", {"an": _wert}, hdr=ADM)
+    _alle = [e for e in call("/api/v1/audit?limit=500", hdr=ADM)[1]
+             if e.get("action") == "kernel_aufraeumen.alle"]
+    check(f"Sammelschalter {'an' if _wert else 'aus'}: neuester Eintrag sagt es",
+          bool(_alle) and (_alle[0].get("detail") or "").startswith("an " if _wert else "aus "),
+          _alle[0].get("detail") if _alle else None)
 
 # ------------------------------------------------ aufraeumen
 for hid in (a_id, b_id, c_id, d_id):

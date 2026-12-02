@@ -318,6 +318,76 @@ check("und schreibt denselben Grund wie der Heartbeat",
 check("insbesondere steht dort keine Nachlaufzeit 'None'",
       "None" not in (jl2.error or ""), jl2.error)
 
+# ------------------------- 0.54.0: abgebrochener Scan markiert den Host
+print("--- ein vom Server abgebrochener Scan markiert den Host ---")
+
+GRENZE_SCAN = scheduling.JOB_MAX_RUNTIME[JobType.scan]
+
+
+def markiert(host_id):
+    with Session(main.engine) as s:
+        return bool(s.get(Host, host_id).pruefung_fehlgeschlagen)
+
+
+h20 = host_anlegen("PFLEGE-20")
+auftrag_anlegen(h20, JobType.scan, JobState.running,
+                gestartet_vor=GRENZE_SCAN + timedelta(minutes=5),
+                regung_vor=timedelta(minutes=1))
+aufraeumen(h20)
+check("Scan ueber der Hoechstlaufzeit: Host markiert", markiert(h20))
+
+h21 = host_anlegen("PFLEGE-21")
+auftrag_anlegen(h21, JobType.scan, JobState.running,
+                gestartet_vor=timedelta(minutes=20),
+                regung_vor=STILLE + timedelta(minutes=1))
+aufraeumen(h21)
+check("verstummter Scan: Host markiert", markiert(h21))
+
+h22 = host_anlegen("PFLEGE-22")
+auftrag_anlegen(h22, JobType.scan, JobState.running,
+                gestartet_vor=timedelta(minutes=10),
+                regung_vor=timedelta(minutes=1))
+aufraeumen(h22, boot_time=(JETZT - timedelta(minutes=5)).timestamp())
+check("Scan von einem Neustart ueberrollt: Host markiert", markiert(h22))
+
+h23 = host_anlegen("PFLEGE-23")
+auftrag_anlegen(h23, JobType.scan, JobState.pending,
+                erstellt_vor=timedelta(days=2),
+                verfaellt_in=-timedelta(hours=1))
+aufraeumen(h23)
+check("wartender Scan verfallen (Host war offline): keine Markierung",
+      not markiert(h23))
+
+h24 = host_anlegen("PFLEGE-24")
+auftrag_anlegen(h24, JobType.patch, JobState.running,
+                gestartet_vor=GRENZE_PATCH + timedelta(hours=1),
+                regung_vor=timedelta(minutes=1))
+aufraeumen(h24)
+check("abgebrochener Patch-Auftrag: keine Markierung", not markiert(h24))
+
+# Das Ergebnis kam an (last_scan nach dem Start), nur der Abschlussbericht
+# ging verloren - der Fall vom 2026-10-21. Dann ist die Pruefung NICHT
+# gescheitert (Gesamtpruefung, Befund 1).
+h26 = host_anlegen("PFLEGE-26")
+auftrag_anlegen(h26, JobType.scan, JobState.running,
+                gestartet_vor=timedelta(minutes=20),
+                regung_vor=STILLE + timedelta(minutes=1))
+with Session(main.engine) as s:
+    _h = s.get(Host, h26)
+    _h.last_scan = JETZT - timedelta(minutes=18)
+    s.add(_h)
+    s.commit()
+aufraeumen(h26)
+check("verstummt, aber Ergebnis nach dem Start angekommen: keine Markierung",
+      not markiert(h26))
+
+h25 = host_anlegen("PFLEGE-25")
+auftrag_anlegen(h25, JobType.scan, JobState.running,
+                gestartet_vor=timedelta(minutes=10),
+                regung_vor=timedelta(minutes=1))
+aufraeumen(h25)
+check("gesunder laufender Scan: keine Markierung", not markiert(h25))
+
 print(f"\nFehler: {fails}")
 print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

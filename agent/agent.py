@@ -1426,7 +1426,15 @@ def kernel_aufraeumen_moeglich() -> bool:
     Das Backend erkennt Debian/Ubuntu nicht an os_version, deshalb meldet
     der Agent es im Heartbeat selbst.
     """
-    return paketmanager() == "apt" and not is_proxmox()
+    mgr = paketmanager()
+    # SUSE seit 0.54.0: dort raeumt 'zypper purge-kernels' nach der
+    # eigenen Regel (multiversion.kernels in zypp.conf) auf. Gemessen auf
+    # openSUSE Leap 16.0: der Dienst, der das sonst beim Start tut, fehlt,
+    # und es lagen sechs Kernelversionen mit rund 700 MB. Auf dnf-Systemen
+    # begrenzt installonly_limit selbst (gemessen: Oracle Linux 10, 3).
+    if mgr == "zypper":
+        return True
+    return mgr == "apt" and not is_proxmox()
 
 
 # Fuer den Heartbeat je Prozess einmal ermittelt: is_proxmox() startet auf
@@ -1515,6 +1523,58 @@ def kernel_aufraeum_plan(installiert: list, laufend: str, vergleich):
     return releases[:grenze], releases[grenze:]
 
 
+def _zypper_kernel_aufraeumen(sink: LogSink) -> None:
+    """
+    SUSE: 'zypper purge-kernels' nach der Regel aus zypp.conf
+    (multiversion.kernels, ab Werk latest,latest-1,running).
+
+    Wie bei apt erst ein Trockenlauf. Abgebrochen wird, wenn er ein Paket
+    entfernen wuerde, das nicht mit 'kernel' beginnt, oder irgendetwas
+    installieren oder aktualisieren wuerde. Fehler landen nur im
+    Protokoll; der Patchlauf bleibt erfolgreich.
+    """
+    code, out = run(["zypper", "--non-interactive", "purge-kernels",
+                     "--dry-run"], timeout=600, env=C_UMGEBUNG)
+    if not _zypper_ok(code):
+        letzte = " / ".join(out.strip().splitlines()[-3:])
+        sink.write(f"Kernel aufraeumen abgebrochen: Trockenlauf "
+                   f"fehlgeschlagen (Code {code}): {letzte}")
+        return
+    # ("package", "REMOVED") deckt Einzahl und Mehrzahl der Kopfzeile ab.
+    weg = sorted(_zypper_block(out, ("package", "REMOVED")))
+    dazu = sorted(_zypper_block(out, ("installed",))
+                  | _zypper_block(out, ("upgraded",)))
+    fremd = [n for n in weg if not n.startswith("kernel")] + dazu
+    if fremd:
+        sink.write("Kernel aufraeumen abgebrochen: der Trockenlauf wuerde "
+                   f"auch andere Pakete anfassen: {', '.join(fremd)}.")
+        return
+    if not weg:
+        sink.write("Kernel aufraeumen: nichts zu entfernen.")
+        return
+    # Der laufende Kernel ist nach dem Patchen nicht mehr der neueste.
+    # Geschuetzt waere er nur durch 'running' in multiversion.kernels -
+    # fehlt das in zypp.conf, entfernte purge-kernels Kernel und Module des
+    # laufenden Systems. Deshalb selbst pruefen (Gesamtpruefung, Befund 3).
+    # 'uname -r' 6.12.0-160000.41-default -> Paketversion 6.12.0-160000.41.<n>;
+    # der Punkt dahinter verhindert, dass ...000.4 auf ...000.41 passt.
+    laufend = os.uname().release
+    basis = laufend.rsplit("-", 1)[0] if "-" in laufend else laufend
+    treffer = [n for n in weg if f"-{basis}." in n or n.endswith(f"-{basis}")]
+    if treffer:
+        sink.write(f"Kernel aufraeumen abgebrochen: der laufende Kernel "
+                   f"{laufend} stuende auf der Liste ({', '.join(treffer)}). "
+                   f"multiversion.kernels in /etc/zypp/zypp.conf pruefen.")
+        return
+    sink.write(f"Kernel aufraeumen: entferne {', '.join(weg)}.")
+    pcode = run_streaming(["zypper", "--non-interactive", "purge-kernels"],
+                          sink, timeout=1800)
+    if _zypper_ok(pcode):
+        sink.write("Kernel aufraeumen: alte Kernel entfernt.")
+    else:
+        sink.write(f"Kernel aufraeumen fehlgeschlagen (Code {pcode}).")
+
+
 def kernel_aufraeumen(sink: LogSink) -> None:
     """
     Entfernt alte Kernel nach dem Patchlauf (Regel: kernel_aufraeum_plan).
@@ -1526,6 +1586,9 @@ def kernel_aufraeumen(sink: LogSink) -> None:
     try:
         if not kernel_aufraeumen_moeglich():
             sink.write("Kernel aufraeumen: auf diesem Host nicht moeglich.")
+            return
+        if paketmanager() == "zypper":
+            _zypper_kernel_aufraeumen(sink)
             return
         code, out = run(
             ["dpkg-query", "-W", "-f=${Package} ${Status}\n",
@@ -1568,7 +1631,8 @@ def kernel_aufraeumen(sink: LogSink) -> None:
         if not pakete:
             sink.write("Kernel aufraeumen: keine passenden Pakete gefunden.")
             return
-        sink.write(f"Kernel aufraeumen: entferne {', '.join(entfernen)}.")
+        sink.write(f"Kernel aufraeumen: pruefe Entfernen von "
+                   f"{', '.join(entfernen)}.")
         scode, sout = run(
             ["apt-get", "-s", "-o", "Debug::NoLocking=true", "purge"] + pakete,
             timeout=600)
@@ -1577,16 +1641,20 @@ def kernel_aufraeumen(sink: LogSink) -> None:
             sink.write(f"Kernel aufraeumen abgebrochen: Simulation "
                        f"fehlgeschlagen (Code {scode}): {letzte}")
             return
+        # Fremd ist jedes Paket ausserhalb der Liste, das entfernt, aber
+        # auch eines, das installiert oder konfiguriert wuerde: ein purge,
+        # der etwas nachzieht, ist kein reines Entfernen alter Kernel mehr.
         fremd = []
         for zeile in sout.splitlines():
             teile = zeile.split()
-            if len(teile) >= 2 and teile[0] in ("Remv", "Purg") \
+            if len(teile) >= 2 and teile[0] in ("Remv", "Purg", "Inst", "Conf") \
                     and teile[1] not in pakete:
                 fremd.append(teile[1])
         if fremd:
             sink.write("Kernel aufraeumen abgebrochen: die Simulation wuerde "
-                       f"auch entfernen: {', '.join(fremd)}.")
+                       f"auch andere Pakete anfassen: {', '.join(fremd)}.")
             return
+        sink.write(f"Kernel aufraeumen: entferne {', '.join(entfernen)}.")
         # 'env' statt Shell, damit DEBIAN_FRONTEND ohne sh -c gesetzt wird.
         pcode = run_streaming(
             ["env", "DEBIAN_FRONTEND=noninteractive",
@@ -1989,6 +2057,29 @@ def _zypper_block(out: str, kopfzeile_enthaelt: tuple) -> set[str]:
     return namen
 
 
+def _scan_fehler(werkzeug: str, code: int, out: str) -> RuntimeError:
+    """Einheitliche Meldung fuer einen gescheiterten Scan, wie bei apt."""
+    letzte = " / ".join(out.strip().splitlines()[-5:])
+    return RuntimeError(f"{werkzeug}-Scan fehlgeschlagen (Code {code}): {letzte}")
+
+
+# zypper-Hinweise (Handbuch, EXIT CODES): 100 Updates, 101 Sicherheits-
+# updates, 102 Neustart noetig, 103 zypper neu starten, 104 Faehigkeit
+# nicht gefunden, 105 Signal, 106 Quelle uebersprungen, 107 rpm-Skript.
+# Alles andere ausser 0 ist ein Fehler - auch 124, so meldet run() eine
+# Zeitueberschreitung (Gesamtpruefung 0.54.0, Befund 2).
+ZYPPER_HINWEISE = range(100, 108)
+
+
+def _zypper_ok(code: int) -> bool:
+    return code == 0 or code in ZYPPER_HINWEISE
+
+
+def _zypper_code_pruefen(code: int, out: str) -> None:
+    if not _zypper_ok(code):
+        raise _scan_fehler("zypper", code, out)
+
+
 def _zypper_sicherheitspakete() -> set[str]:
     """
     Welche Pakete ein reiner Sicherheitslauf anfassen wuerde.
@@ -2019,9 +2110,12 @@ def _zypper_sicherheitspakete() -> set[str]:
     code, out = run(["zypper", "--non-interactive", "patch", "--dry-run",
                      "--category", "security", "--with-interactive"],
                     timeout=900, env=C_UMGEBUNG)
-    # Rueckgabewert absichtlich nicht geprueft: zypper meldet mit 100 bis
-    # 106 lauter Hinweise, die keine Fehler sind ("Updates verfuegbar",
-    # "Neustart noetig"). Was zaehlt, steht in der Ausgabe.
+    # zypper meldet mit 100 bis 107 lauter Hinweise, die keine Fehler sind
+    # ("Updates verfuegbar", "Neustart noetig", "Quelle uebersprungen").
+    # Unter 100 ist es ein Fehler - etwa 7, wenn zypper gesperrt ist; dann
+    # fehlt die Einstufung, und der Scan meldete Sicherheitsupdates als
+    # gewoehnliche.
+    _zypper_code_pruefen(code, out)
     return _zypper_block(out, ZYPPER_KOPF)
 
 
@@ -2034,10 +2128,22 @@ def scan_zypper() -> list[dict]:
     Fassung". Ausgewertet wird sie mit LC_ALL=C, sonst stehen dort
     uebersetzte Ueberschriften und der Auswerter faende nichts.
     """
-    run(["zypper", "--non-interactive", "refresh"], timeout=900,
-        env=C_UMGEBUNG)
+    rcode, rout = run(["zypper", "--non-interactive", "refresh"],
+                      timeout=900, env=C_UMGEBUNG)
+    if rcode != 0:
+        # Nur eine Warnung, wie 'apt-get update': eine unerreichbare Quelle
+        # (gemessen: Code 4) darf nicht jeden Scan zum Fehler machen.
+        # Massgeblich ist der Code von list-updates.
+        log(f"zypper refresh meldet Code {rcode}: "
+            f"{' / '.join(rout.strip().splitlines()[-3:])}", err=True)
     code, out = run(["zypper", "--non-interactive", "--quiet",
                      "list-updates"], timeout=900, env=C_UMGEBUNG)
+    _zypper_code_pruefen(code, out)
+    if code == 106:
+        # Gemessen auf openSUSE Leap 16.0: eine kaputte Quelle wird
+        # uebersprungen, die uebrigen werden gelesen.
+        log("zypper list-updates meldet Code 106: mindestens eine Quelle "
+            "wurde uebersprungen.", err=True)
     sicher = _zypper_sicherheitspakete()
 
     updates = []
@@ -2106,12 +2212,21 @@ def scan_linux() -> list[dict]:
         return updates
 
     if mgr in ("dnf", "yum"):
+        # check-update: 0 heisst "nichts offen", 100 "Updates da", alles
+        # andere ist ein Fehler. Gemessen auf Oracle Linux 10 mit einer
+        # unerreichbaren Quelle: Code 1 und "Error: Failed to download
+        # metadata ..." - vorher wurde diese Zeile als Paket "Error:"
+        # gemeldet.
         code, out = run([mgr, "-q", "check-update"], timeout=900,
                         env=C_UMGEBUNG)
+        if code not in (0, 100):
+            raise _scan_fehler(mgr, code, out)
         sec_code, sec_out = run(
             [mgr, "-q", "check-update", "--security"], timeout=900,
             env=C_UMGEBUNG
         )
+        if sec_code not in (0, 100):
+            raise _scan_fehler(mgr, sec_code, sec_out)
         sicher = {name for name, _ in _dnf_zeilen(sec_out)}
         for name, version in _dnf_zeilen(out):
             updates.append({
@@ -2633,6 +2748,10 @@ def handle_job(job: dict):
         # ------------------------------------------------------------------
         if job_type == "patch":
             ok = patch_windows(sink) if IS_WINDOWS else patch_linux(sink)
+            # Scheitert der Nachlauf-Scan, steht das in jedem folgenden
+            # Bericht dieses Auftrags. Das Backend markiert den Host dann
+            # wie bei einem gescheiterten Scan-Auftrag (0.54.0).
+            nachlauf = {}
 
             def rescan():
                 """
@@ -2647,12 +2766,14 @@ def handle_job(job: dict):
                     sink.write(f"noch offen: {res['found']}")
                 except Exception as exc:  # noqa: BLE001
                     sink.write(f"Nachlauf-Suche fehlgeschlagen: {exc}")
+                    nachlauf["nachlauf_fehlgeschlagen"] = True
 
             if not ok:
                 sink.write("", progress="Fehlgeschlagen")
                 sink.write("Installation fehlgeschlagen.")
                 rescan()
-                report("failed", error="Installation fehlgeschlagen")
+                report("failed", error="Installation fehlgeschlagen",
+                       result=dict(nachlauf) or None)
                 return
 
             sink.write("")
@@ -2681,7 +2802,8 @@ def handle_job(job: dict):
 
             if not needs_reboot:
                 sink.write("Fertig.", progress="Fertig")
-                report("done", result={"rebooting": False, "reboot_required": False},
+                report("done", result={"rebooting": False, "reboot_required": False,
+                                        **nachlauf},
                        reboot=False)
                 return
 
@@ -2697,6 +2819,7 @@ def handle_job(job: dict):
                 report("done", result={
                     "rebooting": False, "reboot_required": True,
                     "blocked_reason": decision.get("reason"),
+                    **nachlauf,
                 }, reboot=True)
                 return
 
@@ -2709,7 +2832,8 @@ def handle_job(job: dict):
 
             delay = params.get("reboot_delay", 30)
             sink.write(f"Neustart in {delay} Sekunden.", progress="Startet neu")
-            report("done", result={"rebooting": True, "reboot_required": True},
+            report("done", result={"rebooting": True, "reboot_required": True,
+                                   **nachlauf},
                    reboot=True)
             time.sleep(3)
             trigger_reboot(delay)

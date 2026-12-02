@@ -1,7 +1,5 @@
 # Checkmk ausblenden Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Ohne angebundenes Checkmk verschwinden alle Checkmk-Bedienelemente; leere URL beim Speichern trennt Checkmk.
 
 **Architecture:** Das Backend meldet `checkmk_angebunden` in `/api/v1/me` und loescht beim Speichern mit leerer URL alle `cmk_*`-Einstellungen. Die Oberflaeche setzt danach eine Klasse `ohne-cmk` am `body`; CSS blendet alle mit `nur-cmk` markierten Stellen aus. Neustart-Auftraege schicken ohne Checkmk `set_downtime: false` (das Backend macht daraus `skip_downtime`). Geplante Patch-Neustarts ohne Checkmk-Ziel laufen kuenftig ohne Downtime (Task 3); Handauftraege bleiben wie sie sind.

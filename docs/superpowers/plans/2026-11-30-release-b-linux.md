@@ -1,7 +1,5 @@
 # Release B, Paket 1 (Linux) — Umsetzungsplan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Alte Kernel auf Debian/Ubuntu nach einem Patchlauf aufräumen (Schalter je Host plus globaler Schalter) und fehlgeschlagene Prüfungen am Host, in der Hostliste und in Checkmk sichtbar machen.
 
 **Architecture:** Der Agent meldet im Heartbeat, ob er aufräumen kann, und räumt nach einem erfolgreichen apt-Patchlauf auf, wenn der Auftrag `kernel_aufraeumen` trägt. Das Backend setzt diesen Parameter an genau einer Stelle, beim Ausliefern im Heartbeat. Ein globaler Schalter ist nur Anzeige und Sammelaktion über die Host-Schalter plus eine gespeicherte Vorgabe für neue Hosts. Ein fehlgeschlagener Scan-Auftrag setzt am Host `pruefung_fehlgeschlagen`, ein erfolgreicher `scan-result` löscht es; Export und Checkmk-Plugin werten es aus.

@@ -65,6 +65,110 @@ check("Filter ist gueltiges JSON mit genau diesem Namen",
       filt == {"op": "=", "left": "name", "right": name}, filt)
 
 
+# ------------------------------------------- Checkmk: Downtime aufheben
+# Gemessen am 2026-12-02 gegen Checkmk 2.3.0p52 und 2.4.0p25: das Loeschen
+# einer Downtime ueber by_id verlangt site_id. Ohne antwortet Checkmk 400,
+# und CO-37 schluckte den Fehler - Downtimes liefen nur noch aus.
+print("--- Checkmk: Downtime aufheben ---")
+dt_client = checkmk.CheckmkClient("https://cmk.example", "meinsite", "u", "geheim")
+dt_koerper = []
+dt_scheitert = {"an": False}
+
+
+async def dt_ersatz(method, path, **kw):
+    if path.startswith("/domain-types/downtime/collections/all"):
+        return {"value": [{"id": "7", "extensions": {"host_name": "web1", "comment": "CO-37: Patch"}},
+                          {"id": "8", "extensions": {"host_name": "web1", "comment": "fremd"}}]}
+    if path == "/domain-types/downtime/actions/delete/invoke":
+        dt_koerper.append(dict(kw.get("json") or {}))
+        if dt_scheitert["an"]:
+            raise checkmk.CheckmkError("Checkmk 400 (Test)")
+        return None
+    return {}
+
+
+dt_client._request = dt_ersatz
+weg = asyncio.run(dt_client.remove_downtime("web1"))
+check("Loeschen schickt site_id der Anbindung mit",
+      dt_koerper == [{"delete_type": "by_id", "downtime_id": "7", "site_id": "meinsite"}],
+      dt_koerper)
+check("nur die CO-37-Downtime wird geloescht, Zaehler 1", weg == 1, weg)
+# Verteiltes Monitoring: steht die Downtime auf einer anderen Site, gilt
+# deren site_id (Gesamtpruefung, Befund 6).
+_echt_dt = dt_ersatz
+
+
+async def dt_ersatz_remote(method, path, **kw):
+    if path.startswith("/domain-types/downtime/collections/all"):
+        return {"value": [{"id": "9", "extensions": {"host_name": "web1", "comment": "CO-37",
+                                                     "site_id": "remote1"}}]}
+    return await _echt_dt(method, path, **kw)
+
+
+dt_koerper.clear()
+dt_client._request = dt_ersatz_remote
+asyncio.run(dt_client.remove_downtime("web1"))
+check("Downtime auf anderer Site: deren site_id wird geschickt",
+      dt_koerper and dt_koerper[0].get("site_id") == "remote1", dt_koerper)
+dt_client._request = dt_ersatz
+dt_koerper.clear()
+dt_scheitert["an"] = True
+erg = asyncio.run(dt_client.remove_downtime_multi(["web1"]))
+check("scheiternes Loeschen erscheint unter failed, nicht als Erfolg",
+      "web1" in erg["failed"] and "web1" not in erg["removed"], erg)
+
+
+# Das Auftragsprotokoll sagt nur "aufgehoben", wenn es stimmt.
+print("--- Checkmk: Protokollzeile nach dem Aufheben ---")
+
+
+class _FakeCmk:
+    def __init__(self, ergebnis):
+        self.ergebnis = ergebnis
+
+    async def remove_downtime_multi(self, names):
+        return self.ergebnis
+
+
+def _dt_auftrag(ergebnis):
+    token = "agenttoken-" + os.urandom(8).hex()
+    with main.Session(main.engine) as s:
+        h = models.Host(hostname=f"DT-{os.urandom(3).hex()}", os_type=models.OSType.linux,
+                        approval_state=models.ApprovalState.approved,
+                        agent_token_hash=main.hash_token(token), reboot_required=False)
+        s.add(h)
+        s.commit()
+        s.refresh(h)
+        j = models.Job(host_id=h.id, job_type=models.JobType.patch, params={},
+                       state=models.JobState.running, started_at=utcnow(),
+                       downtime_ref="web1")
+        s.add(j)
+        s.commit()
+        s.refresh(j)
+        jid = j.id
+    echt = main.get_checkmk
+    main.get_checkmk = lambda session: _FakeCmk(ergebnis)
+    try:
+        payload = main.AgentJobReport(job_id=jid, report_id=os.urandom(8).hex(),
+                                      state=models.JobState.done, log="fertig",
+                                      error=None, result={}, reboot_required=False)
+        with main.Session(main.engine) as s:
+            asyncio.run(main.agent_report(payload=payload, x_agent_token=token, session=s))
+    finally:
+        main.get_checkmk = echt
+    with main.Session(main.engine) as s:
+        return s.get(models.Job, jid).log or ""
+
+
+_log = _dt_auftrag({"removed": {"web1": 1}, "failed": {}})
+check("Aufheben gelungen: 'Downtime aufgehoben'",
+      _log.rstrip().endswith("Downtime aufgehoben"), _log[-80:])
+_log = _dt_auftrag({"removed": {}, "failed": {"web1": "400"}})
+check("Aufheben gescheitert: 'Downtime nicht aufgehoben: web1'",
+      "Downtime nicht aufgehoben: web1" in _log
+      and not _log.rstrip().endswith("Downtime aufgehoben"), _log[-80:])
+
+
 # ------------------------------------------------------ Auftragsprotokolle
 print("--- Auftragsprotokolle: Bereinigung im Betrieb ---")
 

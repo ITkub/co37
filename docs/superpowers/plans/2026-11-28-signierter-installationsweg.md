@@ -589,8 +589,8 @@ als vernachlässigbar.
 
 ## Abschluss
 
-- [ ] superpowers:requesting-code-review über den ganzen Zweig.
-- [ ] superpowers:verification-before-completion: Gesamtlauf, CI-Lauf
+- [ ] Code-Review über den ganzen Zweig.
+- [ ] Verifikation vor Abschluss: Gesamtlauf, CI-Lauf
   (`workflow_dispatch`), `ki-hinweise`, `hostnamen`.
 - [ ] Die Abweichung von der TR-02102-1 (Ed25519 allein, Frist 2035) in der
   öffentlichen Sicherheitsbeschreibung (README, Abschnitt Signaturen) offen

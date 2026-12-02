@@ -251,6 +251,7 @@ class CheckmkClient:
                     "start_time": ext.get("start_time"),
                     "end_time": ext.get("end_time"),
                     "is_service": ext.get("is_service"),
+                    "site_id": ext.get("site_id"),
                 }
             )
         return out
@@ -304,18 +305,31 @@ class CheckmkClient:
         if not targets:
             return 0
 
-        body = {
-            "delete_type": "by_id",
-            "downtime_id": None,
-        }
+        # site_id ist Pflicht: gemessen am 2026-12-02 gegen Checkmk
+        # 2.3.0p52 und 2.4.0p25, ohne sie antwortet die API mit 400
+        # ("Missing data for required field"). Bis 0.53.0 fehlte sie, der
+        # Fehler wurde geschluckt, und Downtimes liefen nur noch aus.
         removed = 0
+        fehler = []
         for dt in targets:
-            body["downtime_id"] = str(dt["id"])
+            body = {
+                "delete_type": "by_id",
+                "downtime_id": str(dt["id"]),
+                # Bei verteiltem Monitoring die Site der Downtime, sonst
+                # die der Anbindung.
+                "site_id": dt.get("site_id") or self.site,
+            }
             try:
                 await self._request(
                     "POST", "/domain-types/downtime/actions/delete/invoke", json=body
                 )
                 removed += 1
-            except CheckmkError:
-                continue
+            except CheckmkError as exc:
+                fehler.append(f"{dt['id']}: {exc}")
+        # Ein gescheitertes Loeschen ist ein Fehler, kein "0 entfernt" -
+        # sonst meldet der Aufrufer Erfolg, waehrend die Downtime steht.
+        if fehler:
+            raise CheckmkError(
+                f"Downtime nicht aufgehoben ({removed} von {len(targets)}): "
+                + "; ".join(fehler)[:500])
         return removed

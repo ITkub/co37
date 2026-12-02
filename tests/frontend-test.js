@@ -2304,6 +2304,59 @@ global.setTimeout = origSetTimeout;
       for (const wert of [false, null, undefined]) {
         api.kernelSchalterZeigen({ kernel_aufraeumen_moeglich: wert, kernel_aufraeumen: true });
         check("moeglich = " + wert + ": Zeile verborgen", zeile.style.display === "none");
+        // 0.54.0 (Mutation M1): verborgen heisst auch nicht angehakt.
+        check("moeglich = " + wert + ": Haken nicht gesetzt", haken.checked === false);
+      }
+
+      // 0.54.0 (Mutation M2): Speichern schickt das Feld nur, wo der
+      // Schalter zu sehen war - gemessen am gesendeten Koerper.
+      const altFetchS = global.fetch;
+      const koerper = [];
+      global.fetch = async (url, opts = {}) => {
+        if ((opts.method || "GET") === "PATCH") koerper.push(JSON.parse(opts.body || "{}"));
+        const k = /\/api\/v1\/hosts$/.test(url) ? [] : {};
+        return { ok: true, status: 200, json: async () => k, text: async () => "" };
+      };
+      try {
+        const dlg = el("dlgHost");
+        if (dlg && typeof dlg.close !== "function") dlg.close = () => {};
+        el("upEnabled").checked = false;
+        api.kernelSchalterZeigen({ kernel_aufraeumen_moeglich: false, kernel_aufraeumen: true });
+        await el("hSave").onclick();
+        check("Speichern an einem Host ohne Faehigkeit: kein kernel_aufraeumen im Koerper",
+              koerper.length === 1 && !("kernel_aufraeumen" in koerper[0]), JSON.stringify(koerper));
+        koerper.length = 0;
+        api.kernelSchalterZeigen({ kernel_aufraeumen_moeglich: true, kernel_aufraeumen: true });
+        await el("hSave").onclick();
+        check("Speichern an einem faehigen Host: kernel_aufraeumen true im Koerper",
+              koerper.length === 1 && koerper[0].kernel_aufraeumen === true, JSON.stringify(koerper));
+      } catch (e) {
+        check("Speichern im Host-Dialog laesst sich pruefen", false, String(e));
+      } finally {
+        global.fetch = altFetchS;
+      }
+
+      // 0.54.0 (Gesamtpruefung, Befund 5): ein gescheitertes Aufheben der
+      // Downtime ist sichtbar, nicht als "aufgehoben" verschwiegen.
+      const altFetchD = global.fetch, altConfirmD = global.confirm;
+      let dtAntwort = { removed: {}, failed: { web1: "Checkmk 400" } };
+      global.fetch = async () => ({ ok: true, status: 200, json: async () => dtAntwort,
+                                    text: async () => "" });
+      global.confirm = () => true;
+      try {
+        api.setzeSprache("de");
+        await el("dtClear").onclick();
+        check("Downtime aufheben gescheitert: Ausgabe nennt den Host als fehlgeschlagen",
+              /Fehlgeschlagen: web1/.test(el("dtOut").textContent), el("dtOut").textContent);
+        dtAntwort = { removed: { web1: 1 }, failed: {} };
+        await el("dtClear").onclick();
+        check("Downtime aufheben gelungen: kein 'Fehlgeschlagen'",
+              !/Fehlgeschlagen/.test(el("dtOut").textContent)
+              && /web1 \(1\)/.test(el("dtOut").textContent), el("dtOut").textContent);
+      } catch (e) {
+        check("Downtime aufheben laesst sich pruefen", false, String(e));
+      } finally {
+        global.fetch = altFetchD; global.confirm = altConfirmD;
       }
     } else check("kernelSchalterZeigen ist exportiert", false);
 
@@ -2388,6 +2441,22 @@ global.setTimeout = origSetTimeout;
         check("Hinweis nennt die frisch geholten Hosts, nicht die vom Oeffnen",
               fragen.length === 1 && fragen[0].indexOf("gamma") >= 0
               && fragen[0].indexOf("alpha") < 0, fragen[0]);
+        // 0.54.0: auch wartende, ausgeschaltete Hosts werden genannt.
+        stand = { an: false, faehig: 3, eingeschaltet: 3, aus: [], aus_wartend: ["delta"], vorgabe: false };
+        log.length = 0; fragen.length = 0;
+        global.confirm = (txt) => { fragen.push(txt); return false; };
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("nur ein wartender Host aus: Rueckfrage nennt ihn",
+              fragen.length === 1 && fragen[0].indexOf("delta") >= 0, fragen[0]);
+        stand = { an: false, faehig: 3, eingeschaltet: 2, aus: ["gamma"], aus_wartend: ["delta"], vorgabe: false };
+        log.length = 0; fragen.length = 0;
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("freigegebener und wartender Host aus: beide genannt",
+              fragen.length === 1 && fragen[0].indexOf("gamma") >= 0
+              && fragen[0].indexOf("delta") >= 0, fragen[0]);
+        global.confirm = (txt) => { fragen.push(txt); return true; };
         // Inzwischen sind alle an: keine Rueckfrage, direkt senden.
         stand = { an: false, faehig: 3, eingeschaltet: 3, aus: [], vorgabe: false };
         await api.loadKernelAufraeumen();

@@ -1,7 +1,5 @@
 # Release B Paket 2 (Backend-Haertung) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Fuenf Restpunkte der Sicherheitspruefung schliessen.
 
 **Architecture:** Jeder Punkt bleibt in seinem Modul (checkmk.py, joblog.py, main.py, build_deb.py, crypto.py). Eine neue In-Prozess-Testreihe `haertung-b` (ohne laufendes Backend, wie `tests/jobstille-test.py`) prueft alle fuenf.

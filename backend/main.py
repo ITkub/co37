@@ -4026,7 +4026,13 @@ async def agent_report(
     # bis zum naechsten Scan stehen lassen. Massgeblich ist der Beginn des
     # Laufs (started_at, sonst created_at) und nicht der Zeitpunkt dieser
     # Meldung - der ist bei einem gepufferten Bericht gerade der falsche.
-    if job.job_type == JobType.scan and payload.state == JobState.failed:
+    #
+    # Seit 0.54.0 auch ein Patch-Auftrag, dessen Nachlauf-Scan scheiterte:
+    # der Agent vermerkt das im Ergebnis. Nur der Wahrheitswert true zaehlt.
+    nachlauf_kaputt = (job.job_type == JobType.patch
+                       and (payload.result or {}).get("nachlauf_fehlgeschlagen") is True)
+    if ((job.job_type == JobType.scan and payload.state == JobState.failed)
+            or nachlauf_kaputt):
         lief_ab = job.started_at or job.created_at
         if host.last_scan is None or lief_ab is None or lief_ab > host.last_scan:
             host.pruefung_fehlgeschlagen = True
@@ -4113,8 +4119,15 @@ async def agent_report(
         if cmk:
             names = [n for n in job.downtime_ref.split(",") if n]
             try:
-                await cmk.remove_downtime_multi(names)
-                job.log = (job.log or "") + "\nDowntime aufgehoben"
+                erg = await cmk.remove_downtime_multi(names)
+                # Nur melden, was stimmt: bis 0.53.0 stand hier immer
+                # "aufgehoben", auch wenn Checkmk das Loeschen abwies.
+                if erg.get("failed"):
+                    zeile = ("\nDowntime nicht aufgehoben: "
+                             + ", ".join(sorted(erg["failed"])))
+                else:
+                    zeile = "\nDowntime aufgehoben"
+                job.log = (job.log or "") + zeile
                 session.add(job)
                 session.commit()
             except CheckmkError:
@@ -4570,11 +4583,21 @@ def kernel_aufraeumen_stand(session: Session) -> dict:
         ).all() if h.kernel_aufraeumen_moeglich is True
     ]
     aus = [h.hostname for h in faehige if h.kernel_aufraeumen is not True]
+    # Wartende Hosts schaltet der Sammelschalter mit (siehe unten). Die
+    # Rueckfrage bei "alle an" nennt deshalb auch sie, gezaehlt werden sie
+    # aber nicht (0.54.0).
+    aus_wartend = [
+        h.hostname for h in session.exec(
+            select(Host).where(Host.approval_state == ApprovalState.pending)
+            .order_by(Host.hostname)
+        ).all() if h.kernel_aufraeumen_moeglich is True and h.kernel_aufraeumen is not True
+    ]
     return {
         "an": bool(faehige) and not aus,
         "faehig": len(faehige),
         "eingeschaltet": len(faehige) - len(aus),
         "aus": aus,
+        "aus_wartend": aus_wartend,
         "vorgabe": _setting(session, "kernel_aufraeumen_vorgabe", "false") == "true",
     }
 
