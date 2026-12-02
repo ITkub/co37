@@ -85,6 +85,16 @@ def protokoll(job_id):
 
 GEPLANT = {"scheduled": True, "reboot_if_needed": True, "downtime_minutes": 30}
 
+# Wessen Verknuepfung die Downtime bekommt, ohne Checkmk zu befragen: die
+# Ersatzfunktion merkt sich die Quelle und laesst das Abrufen scheitern -
+# dann wird nicht neu gestartet, und es geht nichts ins Netz.
+QUELLEN = []
+
+
+async def ziele_mitschneiden(quelle, cmk):
+    QUELLEN.append(type(quelle).__name__)
+    raise main.CheckmkError("nicht erreichbar (Test)")
+
 with TestClient(main.app) as klient:
     anmeldung = klient.post("/api/v1/agent/enroll", json={
         "hostname": "TEST-NEUSTART01", "os_type": "linux",
@@ -136,7 +146,9 @@ with TestClient(main.app) as klient:
         s.add(bereich)
         s.commit()
         aid = bereich.id
-    host_setzen(hid, area_id=aid, checkmk_hosts=["eigener"])
+    # Host ebenfalls ohne Verknuepfung - mit einer springt sie ein
+    # (Block "Bereichslauf, Bereich ohne Ziel, Host verknuepft").
+    host_setzen(hid, area_id=aid, checkmk_hosts=[])
     code, res, jid = freigabe({**GEPLANT, "source_area_id": aid})
     check("Bereich ohne Verknuepfung: freigegeben ohne Downtime",
           code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
@@ -154,10 +166,33 @@ with TestClient(main.app) as klient:
         s.commit()
         vid = verknuepft.id
     host_setzen(hid, area_id=vid, checkmk_hosts=[])
-    code, res, jid = freigabe({**GEPLANT, "followup": True})
+    original_ziele = main.downtime_targets
+    main.downtime_targets = ziele_mitschneiden
+    QUELLEN.clear()
+    try:
+        code, res, jid = freigabe({**GEPLANT, "followup": True})
+    finally:
+        main.downtime_targets = original_ziele
     check("Nachschlag, Bereich verknuepft, Host nicht: kein Neustart ohne Downtime",
           code == 200 and not (res.get("approved") is True
                                and res.get("downtime_set") is False), (code, res))
+    check("Nachschlag: die Downtime gilt der Verknuepfung des Bereichs",
+          QUELLEN == ["Area"], QUELLEN)
+
+    print("--- Bereichslauf, Bereich ohne Ziel, Host verknuepft ---")
+    host_setzen(hid, area_id=aid, checkmk_hosts=["web-eigen"])
+    main.downtime_targets = ziele_mitschneiden
+    QUELLEN.clear()
+    try:
+        code, res, jid = freigabe({**GEPLANT, "source_area_id": aid})
+    finally:
+        main.downtime_targets = original_ziele
+    check("Bereich ohne Ziel, Host verknuepft: kein Neustart ohne Downtime",
+          code == 200 and not (res.get("approved") is True
+                               and res.get("downtime_set") is False), (code, res))
+    check("dann gilt die Downtime der Verknuepfung des Hosts",
+          QUELLEN == ["Host"], QUELLEN)
+    host_setzen(hid, area_id=vid, checkmk_hosts=[])
     host_setzen(hid, area_id=aid)
     code, res, jid = freigabe({**GEPLANT, "followup": True})
     check("Nachschlag, Bereich ebenfalls ohne Verknuepfung: ohne Downtime freigegeben",
@@ -184,6 +219,21 @@ with TestClient(main.app) as klient:
     check("Jetzt patchen ohne Richtlinie: weiter kein Neustart",
           code == 200 and res.get("approved") is False, (code, res))
     host_setzen(hid, auto_reboot=True)
+
+    print("--- Checkmk eingerichtet, Zugang unlesbar ---")
+    # Schluessel gewechselt oder Klartext-Rest: get_checkmk() liefert None,
+    # eingerichtet ist Checkmk trotzdem. Dann nicht still ohne Downtime.
+    with main.Session(main.engine) as s:
+        row = s.get(models.Setting, "cmk_secret")
+        row.value = "enc:v1:nicht-entschluesselbar"
+        s.add(row)
+        s.commit()
+    code, res, jid = freigabe(GEPLANT)
+    check("unlesbares Secret: geplanter Patch startet nicht ohne Downtime",
+          code == 200 and res.get("approved") is False, (code, res))
+    check("und das Protokoll nennt den Grund",
+          "Zugang nicht nutzbar" in protokoll(jid), protokoll(jid))
+    checkmk_anbinden(True)
 
     print("--- Gegenproben: unveraendert ---")
     code, res, jid = freigabe({"manual": True, "downtime_minutes": 30})

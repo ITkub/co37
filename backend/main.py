@@ -2009,6 +2009,19 @@ def require_approved(host: Host) -> Host:
 # ======================================================================
 # Checkmk-Zugang
 # ======================================================================
+def checkmk_eingerichtet(session: Session) -> bool:
+    """
+    Ob Checkmk eingerichtet ist: URL, Site, Benutzer und Secret liegen vor.
+
+    Bewusst ohne Entschluesseln. get_checkmk() liefert auch dann None, wenn
+    das Secret nicht lesbar ist - das ist eine Stoerung, kein "ohne
+    Checkmk". Wer beides verwechselt, blendet die Downtime aus oder startet
+    ohne sie neu, obwohl Checkmk eingerichtet ist.
+    """
+    return all(_setting(session, k) for k in
+               ("cmk_url", "cmk_site", "cmk_user", "cmk_secret"))
+
+
 def klartext_verschluesseln(session: Session) -> int:
     """
     Stellt Klartext-Altbestaende in Geheimfeldern auf verschluesselt um.
@@ -3777,12 +3790,25 @@ async def agent_pre_reboot(
     # hat der Bereich seine eigene. Area und Host tragen dieselben
     # Feldnamen (checkmk_hosts, checkmk_downtime_all), has_downtime_target()
     # und downtime_targets() lesen nur diese, unabhaengig vom Typ.
+    #
+    # Hat die erste Quelle kein Ziel, springt eine zweite ein: beim
+    # Bereichslauf der Host selbst, beim Nachschlag (der kein
+    # source_area_id traegt, auch wenn ein Bereichslauf die Kette eroeffnet
+    # hat) der Bereich des Hosts. Sonst liefe ein Neustart ohne Downtime,
+    # obwohl eine Verknuepfung da ist.
     dt_source = host
+    ersatz = None
     area_id = job.params.get("source_area_id")
     if area_id:
         area = session.get(Area, area_id)
         if area:
             dt_source = area
+            ersatz = host
+    elif job.params.get("followup") and host.area_id:
+        ersatz = session.get(Area, host.area_id)
+    if (ersatz is not None and not has_downtime_target(dt_source)
+            and has_downtime_target(ersatz)):
+        dt_source = ersatz
 
     def deny(reason: str):
         job.log = (job.log or "") + f"\nNeustart nicht freigegeben: {reason}"
@@ -3822,15 +3848,14 @@ async def agent_pre_reboot(
     # Ist ein Ziel verknuepft, gilt weiter: scheitert die Downtime,
     # unterbleibt der Neustart.
     #
-    # Ein Nachschlag (followup) traegt kein source_area_id, auch wenn ein
-    # Bereichslauf die Kette eroeffnet hat. Hat der Bereich des Hosts ein
-    # Ziel, zaehlt das hier mit - sonst startete der Nachschlag still ohne
-    # Downtime neu, wo der Bereichslauf eine gesetzt hat.
-    ziel_da = has_downtime_target(dt_source)
-    if not ziel_da and job.params.get("followup") and host.area_id:
-        bereich = session.get(Area, host.area_id)
-        ziel_da = bool(bereich and has_downtime_target(bereich))
-    if not manual and (cmk is None or not ziel_da):
+    # "Nicht angebunden" heisst: nicht eingerichtet. Ist Checkmk
+    # eingerichtet, der Zugang aber unlesbar (Schluessel gewechselt,
+    # Klartext-Rest), liefert get_checkmk() ebenfalls None - dann wird
+    # nicht still ohne Downtime neu gestartet, sondern abgelehnt.
+    if not manual and cmk is None and checkmk_eingerichtet(session):
+        return deny("Checkmk eingerichtet, Zugang nicht nutzbar - "
+                    "Neustart unterbunden")
+    if not manual and (cmk is None or not has_downtime_target(dt_source)):
         grund = ("kein Checkmk angebunden" if cmk is None
                  else "keine Checkmk-Verknuepfung")
         job.log = (job.log or "") + f"\nNeustart ohne Downtime ({grund})"
@@ -6640,7 +6665,9 @@ def whoami(who: Principal = Depends(require_login),
         # hinterlegt) - fuer jede Rolle, weil auch ein Benutzer mit
         # Neustart-Recht den Downtime-Haken sieht. Nur fuer die Anzeige;
         # /checkmk/status bleibt den Administratoren vorbehalten.
-        "checkmk_angebunden": get_checkmk(session) is not None,
+        # Eingerichtet, nicht "gerade nutzbar": bei unlesbarem Secret
+        # bleibt der Downtime-Haken sichtbar, der Server lehnt dann ab.
+        "checkmk_angebunden": checkmk_eingerichtet(session),
         "must_change_password": bool(
             who.user.must_change_password if who.user else False),
         # Damit die Oberflaeche im Reiter Konto den richtigen Block zeigt:

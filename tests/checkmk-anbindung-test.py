@@ -102,6 +102,13 @@ check("ohne Secret: nicht angebunden", angebunden() is False, angebunden())
 setze({"cmk_secret": encrypt("geheim"), "cmk_verify_ssl": "true"})
 check("mit allen vier Angaben: angebunden", angebunden() is True, angebunden())
 
+# Unlesbares Secret (Schluessel gewechselt): eingerichtet bleibt
+# eingerichtet - sonst verschwaende der Downtime-Haken, und Neustarts
+# liefen ohne Downtime, obwohl Checkmk da ist.
+setze({"cmk_secret": "enc:v1:nicht-entschluesselbar"})
+check("unlesbares Secret: weiter angebunden", angebunden() is True, angebunden())
+setze({"cmk_secret": encrypt("geheim")})
+
 print("--- Leere URL trennt ---")
 code, res = call("/api/v1/checkmk/config",
                  {"url": "   ", "site": "x", "user": "y", "secret": ""}, hdr=ADM)
