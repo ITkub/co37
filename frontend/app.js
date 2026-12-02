@@ -1367,6 +1367,10 @@ function rebootHost(id){
   const h = HOSTS.find(x => x.id === id);
   REBOOT_ID = id;
   const linked = hasDt(h);
+  // Den Haken gibt es nur, wenn eine Downtime ueberhaupt gesetzt werden
+  // kann: Checkmk angebunden und der Host verknuepft. Sonst geht der
+  // Auftrag ohne Downtime hinaus.
+  const dtMoeglich = cmkAngebunden() && linked;
 
   document.getElementById("rbTitle").textContent =
     t("reboot.dialog_title", { host: h.display_name || h.hostname });
@@ -1377,13 +1381,16 @@ function rebootHost(id){
   // "alle Checkmk-Hosts". Ohne Ziel bleibt er aus - er liesse sich ohnehin
   // nicht erfuellen, und der Hinweis darunter sagt es. Wer es trotzdem will,
   // kann ihn setzen.
-  rbDowntime.checked = linked;
+  rbDowntime.checked = dtMoeglich;
+  document.getElementById("rbDtRow").style.display = dtMoeglich ? "" : "none";
+  document.getElementById("rbDtMinRow").style.display = dtMoeglich ? "" : "none";
   rbDtMin.value = h.downtime_minutes || 30;
   rbGrace.value = 10;
 
-  document.getElementById("rbWarn").innerHTML = linked
-    ? t("reboot.downtime_target", { ziel: esc(dtTargetText(h)) })
-    : `<span style="color:var(--led-pending)">${t("reboot.no_link")}</span>`;
+  document.getElementById("rbWarn").innerHTML = !cmkAngebunden() ? ""
+    : linked
+      ? t("reboot.downtime_target", { ziel: esc(dtTargetText(h)) })
+      : `<span style="color:var(--led-pending)">${t("reboot.no_link")}</span>`;
 
   document.getElementById("dlgReboot").showModal();
 }
@@ -1393,7 +1400,8 @@ document.getElementById("rbGo").onclick = async () => {
   const dtMin = parseInt(rbDtMin.value) || 30;
   await api("POST", `/api/v1/hosts/${REBOOT_ID}/jobs`, {
     job_type: "reboot",
-    set_downtime: rbDowntime.checked,
+    set_downtime: document.getElementById("rbDtRow").style.display !== "none"
+                  && rbDowntime.checked,
     grace_minutes: grace,
     downtime_minutes: dtMin,
     params: {}
@@ -1657,7 +1665,10 @@ function renderRackHead(){
     if (i === 0) return `<div class="slot">${esc(t(label))}</div>`;
     if (!label) return "<div></div>";
     const last = i === RACK_COLUMNS.length - 1;
-    return `<div${last ? ' style="text-align:right"' : ""}>${esc(t(label))}</div>`;
+    // Die Checkmk-Spalte traegt dieselbe Klasse wie ihre Datenzellen -
+    // ohne Checkmk blendet das Stylesheet beide gemeinsam aus.
+    const cls = label === "rack.checkmk" ? ' class="cmk"' : "";
+    return `<div${cls}${last ? ' style="text-align:right"' : ""}>${esc(t(label))}</div>`;
   }).join("");
 }
 
@@ -1665,6 +1676,19 @@ function renderRackHead(){
 // "alle Checkmk-Hosts" ersetzt die Verknuepfung - ohne diese Pruefung
 // warnt die Oberflaeche weiter vor einem fehlenden Checkmk-Host,
 // obwohl das Backend die Downtime setzt.
+/**
+ * Ob ein Checkmk angebunden ist. Kommt aus /api/v1/me und gilt fuer jede
+ * Rolle - CMK_STATUS laedt nur fuer Administratoren.
+ */
+function cmkAngebunden(){
+  return !!(ME && ME.checkmk_angebunden);
+}
+
+/** Blendet ohne angebundenes Checkmk alle mit nur-cmk markierten Stellen aus. */
+function checkmkSichtbarkeit(){
+  document.body.classList.toggle("ohne-cmk", !cmkAngebunden());
+}
+
 function hasDt(h){
   return !!(h.checkmk_hosts?.length || h.checkmk_downtime_all);
 }
@@ -1701,12 +1725,15 @@ function editHost(id){
 
   // Planung vorbelegen
   plWhen.value = "";
-  plDowntime.checked = true;
   plGrace.value = 120;
   const linked = hasDt(h);
-  document.getElementById("plHint").innerHTML = linked
-    ? t("plan.downtime_summary", { minuten: h.downtime_minutes, ziel: esc(dtTargetText(h)) })
-    : `<span style="color:var(--led-pending)">${t("plan.no_link_hint")}</span>`;
+  const dtMoeglich = cmkAngebunden() && linked;
+  plDowntime.checked = dtMoeglich;
+  plDtRow.style.display = dtMoeglich ? "" : "none";
+  document.getElementById("plHint").innerHTML = !cmkAngebunden() ? ""
+    : linked
+      ? t("plan.downtime_summary", { minuten: h.downtime_minutes, ziel: esc(dtTargetText(h)) })
+      : `<span style="color:var(--led-pending)">${t("plan.no_link_hint")}</span>`;
 
   // Erster Reiter beim Öffnen
   document.querySelectorAll("#hTabs button").forEach((x,i) => x.classList.toggle("on", i === 0));
@@ -1785,7 +1812,9 @@ document.getElementById("plSet").onclick = async () => {
 
   const h = HOSTS.find(x => x.id === EDIT_ID);
   const linked = hasDt(h);
-  const wantDt = plDowntime.checked;
+  // Verborgene Zeile heisst: keine Downtime moeglich, gleich was der
+  // Haken zuletzt war.
+  const wantDt = plDtRow.style.display !== "none" && plDowntime.checked;
 
   let msg = t("ask.schedule_reboot",
                { host: h.hostname, zeit: when.toLocaleString(zeitSprache()) }) + "\n\n";
@@ -1955,15 +1984,22 @@ document.getElementById("dlgSettings").addEventListener("close", () => {
 });
 
 document.getElementById("cSave").onclick = async () => {
+  // Leere URL heisst Trennen - das Backend loescht dann die Anbindung.
+  const trennen = !cUrl.value.trim();
   await api("POST", "/api/v1/checkmk/config", {
     url: cUrl.value.trim(), site: cSite.value.trim(), user: cUser.value.trim(),
     secret: cSecret.value, verify_ssl: cVerify.checked
   });
   cSecret.value = "";
   CMK_STATUS = null;
+  // Anbindung neu lesen, damit die Checkmk-Stellen sofort erscheinen oder
+  // verschwinden - nicht erst beim naechsten Neuladen der Seite.
+  try { ME = await api("GET", "/api/v1/me"); } catch(e){}
+  checkmkSichtbarkeit();
+  render();
   await loadCmk();
   await loadCmkForm();
-  toast(t("msg.cmk_connected"));
+  toast(t(trennen ? "msg.cmk_disconnected" : "msg.cmk_connected"));
 };
 
 /* ---------- Agents ---------- */
@@ -3348,7 +3384,9 @@ async function rebootArea(areaId){
     try {
       await api("POST", `/api/v1/hosts/${h.id}/jobs`, {
         job_type: "reboot",
-        set_downtime: true,
+        // Ohne Checkmk keine Downtime - sonst blockiert eine noch
+        // hinterlegte Bereichs-Verknuepfung den Neustart.
+        set_downtime: cmkAngebunden(),
         grace_minutes: 10,
         downtime_minutes: (a && a.downtime_minutes) || h.downtime_minutes || 30,
         // source_area_id wie bei patchArea() - die Downtime bei der
@@ -3432,6 +3470,7 @@ async function startApp(){
   }
   document.getElementById("whoami").textContent =
     ME.username + (ME.is_admin ? " · " + t("settings.users.role_admin") : "");
+  checkmkSichtbarkeit();
   // Reiter, die nur Administratoren sehen sollen
   document.querySelectorAll(".admin-only").forEach(el => {
     el.style.display = ME.is_admin ? "" : "none";

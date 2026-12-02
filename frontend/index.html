@@ -118,6 +118,14 @@ input[type=checkbox]{accent-color:var(--accent)}
 .rack-head,.unit{display:grid;
   grid-template-columns:38px 6px minmax(160px,1.4fr) 62px 70px 70px minmax(130px,1fr) 360px;
   align-items:center;gap:10px}
+/* Ohne angebundenes Checkmk (Klasse am body, gesetzt aus /api/v1/me)
+   verschwindet alles, was nur mit Checkmk Sinn hat. Die Hostliste
+   verliert dabei ihre Checkmk-Spalte - in Kopf- UND Datenzeile, sonst
+   laufen die beiden getrennten Raster auseinander. */
+.ohne-cmk .nur-cmk{display:none !important}
+.ohne-cmk .rack-head,.ohne-cmk .unit{
+  grid-template-columns:38px 6px minmax(160px,1.4fr) 62px 70px 70px 360px;}
+.ohne-cmk .rack-head>.cmk,.ohne-cmk .unit>.cmk{display:none !important}
 .rack-head{padding:9px 14px 9px 0;background:var(--surface-2);
   border-bottom:1px solid var(--line);font-family:var(--font-ui);font-size:10px;
   font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--muted-2)}
@@ -534,10 +542,10 @@ dialog#dlgSettings .hint{max-width:78ch}
   <div class="dlg-head"><span id="hTitle" data-i18n="host.title">Host</span><button data-close data-i18n="common.close">Close</button></div>
   <div class="tabs" id="hTabs">
     <button class="on" data-htab="htAllg" data-i18n="host.tab.general">General</button>
-    <button data-htab="htCmk">Checkmk</button>
+    <button class="nur-cmk" data-htab="htCmk">Checkmk</button>
     <button data-htab="htUpd" data-i18n="host.tab.schedule_update">Schedule update</button>
     <button data-htab="htPlan" data-i18n="host.tab.schedule_reboot">Schedule restart</button>
-    <button data-htab="htDt" data-i18n="host.tab.downtime">Downtime</button>
+    <button class="nur-cmk" data-htab="htDt" data-i18n="host.tab.downtime">Downtime</button>
   </div>
   <div class="dlg-body">
 
@@ -616,7 +624,7 @@ dialog#dlgSettings .hint{max-width:78ch}
         <button id="plWeekend" data-i18n="plan.saturday_0300">Saturday 03:00</button>
       </div>
 
-      <label class="check" id="plDtRow" data-i18n="plan.set_downtime"><input type="checkbox" id="plDowntime" checked> Set a Checkmk downtime first</label>
+      <label class="check nur-cmk" id="plDtRow" data-i18n="plan.set_downtime"><input type="checkbox" id="plDowntime" checked> Set a Checkmk downtime first</label>
       <div class="row">
         <label style="max-width:230px" data-i18n="plan.grace_minutes">Grace period (minutes)<input id="plGrace" type="number" min="1" max="10080" value="120"></label>
       </div>
@@ -683,7 +691,7 @@ dialog#dlgSettings .hint{max-width:78ch}
       <label class="check" data-i18n="plan.auto_reboot"><input type="checkbox" id="aUpReboot"> Restart automatically when required</label>
     </div>
 
-    <div class="section">
+    <div class="section nur-cmk">
       <div class="section-title" data-i18n="area.cmk_title">Checkmk link for the collective run</div>
       <div class="hint" data-i18n="host.cmk_hint">More than one host can be selected. When this host goes down, other objects are often affected too — cluster resources, services, dependent applications. All selected ones get the same downtime.</div>
       <input id="aCmkSearch" placeholder="Search Checkmk hosts" data-i18n-placeholder="host.cmk_search">
@@ -1075,9 +1083,9 @@ dialog#dlgSettings .hint{max-width:78ch}
   <div class="dlg-head"><span id="rbTitle" data-i18n="reboot.title">Restart</span><button data-close data-i18n="common.close4">Close</button></div>
   <div class="dlg-body">
     <div class="hint" id="rbInfo"></div>
-    <label class="check" data-i18n="reboot.set_downtime"><input type="checkbox" id="rbDowntime" checked> Set a Checkmk downtime first</label>
+    <label class="check nur-cmk" id="rbDtRow" data-i18n="reboot.set_downtime"><input type="checkbox" id="rbDowntime" checked> Set a Checkmk downtime first</label>
     <div class="row">
-      <label style="max-width:210px" data-i18n="reboot.downtime_minutes">Downtime (minutes)<input id="rbDtMin" type="number" min="1" max="1440"></label>
+      <label class="nur-cmk" id="rbDtMinRow" style="max-width:210px" data-i18n="reboot.downtime_minutes">Downtime (minutes)<input id="rbDtMin" type="number" min="1" max="1440"></label>
       <label style="max-width:210px" data-i18n="reboot.grace_minutes">Grace period (minutes)<input id="rbGrace" type="number" min="1" max="10080" value="10"></label>
     </div>
     <div class="hint" data-i18n-html="reboot.grace_hint">The <b>grace period</b> limits how long the job stays valid. If the host is unreachable now and only reports in afterwards, the restart is <b>no longer carried out</b> but discarded as expired. Without that limit a server that is currently off would restart in the middle of the working day the next time it is switched on.</div>

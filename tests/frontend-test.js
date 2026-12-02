@@ -152,7 +152,14 @@ const DIALOGE_OFFEN = [];
 global.document = {
   documentElement: { dataset: {} },
   cookie: "",
-  body: { appendChild() {}, removeChild() {}, style: {} },
+  body: { appendChild() {}, removeChild() {}, style: {},
+          classList: {
+            _c: new Set(),
+            add(c) { this._c.add(c); }, remove(c) { this._c.delete(c); },
+            toggle(c, on) { (on === undefined ? !this._c.has(c) : on)
+                              ? this._c.add(c) : this._c.delete(c); },
+            contains(c) { return this._c.has(c); },
+          } },
   addEventListener(typ, fn) { if (typ === "click") CLICK_HANDLER = fn; },
   removeEventListener() {},
   getElementById: el,
@@ -249,6 +256,9 @@ const EXPORTS = "\nreturn { loadAgentsTab, loadCmk, loadCmkForm, copy, fmtSize, 
   + "installHost: typeof installHost !== 'undefined' ? installHost : null, "
   + "installAll: typeof installAll !== 'undefined' ? installAll : null, "
   + "brauchtPaket: typeof brauchtPaket !== 'undefined' ? brauchtPaket : null, "
+  + "cmkAngebunden: typeof cmkAngebunden !== 'undefined' ? cmkAngebunden : null, "
+  + "checkmkSichtbarkeit: typeof checkmkSichtbarkeit !== 'undefined' ? checkmkSichtbarkeit : null, "
+  + "editHost: typeof editHost !== 'undefined' ? editHost : null, "
   + "setAgentVer: (v) => { AGENT_VER = v; }, setActive: (a) => { ACTIVE = a; } };";
 const wrapped = new Function(script + EXPORTS);
 let api;
@@ -463,6 +473,10 @@ global.setTimeout = origSetTimeout;
   const hosts = await hostsResp.json();
   if (hosts.length) {
     api.setHosts ? api.setHosts(hosts) : null;
+    // Mit angebundenem Checkmk steht immer ein Hinweis da (Ziel oder
+    // fehlende Verknuepfung). Ohne Anbindung bleibt er bewusst leer.
+    const meVorherRb = api.getMe();
+    api.setMe({ ...(meVorherRb || {}), checkmk_angebunden: true });
     try {
       api.rebootHost(hosts[0].id);
       check("Dialog gefuellt", el("rbTitle").textContent.length > 0, el("rbTitle").textContent);
@@ -471,6 +485,7 @@ global.setTimeout = origSetTimeout;
       check("Downtime-Dauer vorbelegt", Number(el("rbDtMin").value) > 0, String(el("rbDtMin").value));
       check("Warnhinweis vorhanden", el("rbWarn").innerHTML.length > 0);
     } catch(e){ check("rebootHost laeuft durch", false, e.message); }
+    api.setMe(meVorherRb);
   } else {
     console.log("      (kein Host vorhanden, uebersprungen)");
   }
@@ -488,6 +503,10 @@ global.setTimeout = origSetTimeout;
     const alle = mk(95004, { checkmk_downtime_all: true });
     const fehlt = mk(95005, { checkmk_hosts: undefined });
     api.setHosts([ohne, einer, mehrere, alle, fehlt]);
+    // Dieser Block beschreibt den Dialog bei angebundenem Checkmk. Ohne
+    // Anbindung gibt es den Haken gar nicht (Block "Checkmk ausblenden").
+    const meVorher = api.getMe();
+    api.setMe({ ...(meVorher || {}), checkmk_angebunden: true });
 
     api.rebootHost(ohne.id);
     check("ohne Checkmk-Verknuepfung: Haken ist nicht gesetzt",
@@ -516,6 +535,7 @@ global.setTimeout = origSetTimeout;
     api.rebootHost(fehlt.id);
     check("fehlendes Feld checkmk_hosts zaehlt als ohne Verknuepfung",
           el("rbDowntime").checked === false);
+    api.setMe(meVorher);
   }
 
   console.log("\n=== Zeitzonen ===");
@@ -2396,6 +2416,164 @@ global.setTimeout = origSetTimeout;
         const text = api.t(k, { anzahl: 1, von: 3, hosts: "x" });
         check(`${k} (${sprache}) ist uebersetzt`, text && text !== k, text);
       }
+    }
+    api.setzeSprache("de");
+  }
+
+
+  // --- Checkmk ausblenden (Release B) --------------------------------
+  console.log("=== Checkmk ausblenden ===");
+  {
+    // Das oeffnende Tag des Elements mit dieser id bzw. diesem Merkmal
+    const tag = (merkmal) => {
+      const i = html.indexOf(merkmal);
+      if (i < 0) return "";
+      return html.slice(html.lastIndexOf("<", i), html.indexOf(">", i) + 1);
+    };
+    for (const [name, merkmal] of [
+      ["Host-Reiter Checkmk", 'data-htab="htCmk"'],
+      ["Host-Reiter Downtime", 'data-htab="htDt"'],
+      ["Neustart: Zeile mit Downtime-Haken", 'id="rbDtRow"'],
+      ["Neustart: Downtime-Minuten", 'id="rbDtMinRow"'],
+      ["Zeitplan: Downtime-Zeile", 'id="plDtRow"'],
+    ]) check(name + " traegt nur-cmk", /class="[^"]*\bnur-cmk\b/.test(tag(merkmal)), tag(merkmal));
+    const aCmk = html.indexOf('id="aCmkSearch"');
+    const abschnitte = [...html.slice(0, aCmk).matchAll(/<div class="section( [^"]*)?">/g)];
+    const bereichAbschnitt = abschnitte.length ? abschnitte[abschnitte.length - 1][0] : "";
+    check("Bereich: Checkmk-Abschnitt traegt nur-cmk", /nur-cmk/.test(bereichAbschnitt), bereichAbschnitt);
+    check("Einstellungen: Reiter Checkmk bleibt immer sichtbar",
+          !/nur-cmk/.test(tag('data-tab="tabCmk"')), tag('data-tab="tabCmk"'));
+    check("CSS blendet nur-cmk unter ohne-cmk aus",
+          /\.ohne-cmk \.nur-cmk\s*\{\s*display:\s*none/.test(html));
+    const raster = html.match(/\.ohne-cmk \.rack-head,\s*\.ohne-cmk \.unit\s*\{[^}]*grid-template-columns:([^;]*);/);
+    check("Hostliste ohne Checkmk: Raster mit sieben Spalten",
+          raster && raster[1].trim().split(/\s+(?![^(]*\))/).length === 7, raster && raster[1]);
+    check("Hostliste ohne Checkmk: Checkmk-Zelle ausgeblendet",
+          /\.ohne-cmk \.rack-head>\.cmk,\s*\.ohne-cmk \.unit>\.cmk\s*\{\s*display:\s*none/.test(html));
+    api.setzeSprache("de");
+    api.renderRackHead();
+    check("Kopfzelle der Checkmk-Spalte traegt die Klasse cmk",
+          /<div class="cmk">Checkmk<\/div>/.test(el("rackHead").innerHTML), el("rackHead").innerHTML);
+
+    if (typeof api.checkmkSichtbarkeit === "function" && typeof api.cmkAngebunden === "function") {
+      api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: false });
+      api.checkmkSichtbarkeit();
+      check("ohne Checkmk: body traegt ohne-cmk",
+            document.body.classList.contains("ohne-cmk") && api.cmkAngebunden() === false);
+      api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+      api.checkmkSichtbarkeit();
+      check("mit Checkmk: body ohne ohne-cmk",
+            !document.body.classList.contains("ohne-cmk") && api.cmkAngebunden() === true);
+    } else check("cmkAngebunden und checkmkSichtbarkeit sind exportiert", false);
+
+    // Auftraege mitschneiden
+    const altFetch = global.fetch, altConfirm = global.confirm;
+    const auftraege = [];
+    let meAntwort = { username: "admin", is_admin: true, checkmk_angebunden: false };
+    let meAbrufe = 0;
+    global.fetch = async (url, opts = {}) => {
+      const pfad = String(url).replace(/^https?:\/\/[^/]+/, "");
+      if ((opts.method || "GET") === "POST" && /\/jobs$/.test(pfad))
+        auftraege.push(JSON.parse(opts.body));
+      let koerper = {};
+      if (/\/api\/v1\/me$/.test(pfad)) { meAbrufe++; koerper = meAntwort; }
+      else if (/\/api\/v1\/(hosts|areas|jobs)/.test(pfad)) koerper = [];
+      return { ok: true, status: 200, json: async () => koerper, text: async () => "" };
+    };
+    global.confirm = () => true;
+    const verknuepft = { id: 41, hostname: "web-41", os_type: "linux", approval_state: "approved",
+                         last_seen: new Date().toISOString(), downtime_minutes: 30,
+                         checkmk_hosts: ["web-41"], checkmk_downtime_all: false };
+    const frei = { ...verknuepft, id: 42, hostname: "web-42", checkmk_hosts: [] };
+    try {
+      api.setHosts([verknuepft, frei]);
+      // Nach jedem Auftrag laedt die Oberflaeche die Hostliste neu - die
+      // Attrappe liefert dort eine leere Liste. Also vor jedem Schritt setzen.
+      const neustart = async (host, angebunden) => {
+        api.setHosts([verknuepft, frei]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: angebunden });
+        api.rebootHost(host.id);
+        auftraege.length = 0;
+        await el("rbGo").onclick();
+        return auftraege[0] || {};
+      };
+      let a = await neustart(verknuepft, false);
+      check("Neustart ohne Checkmk: Haken aus, Hinweis leer",
+            el("rbDowntime").checked === false && el("rbWarn").innerHTML === "", el("rbWarn").innerHTML);
+      check("Neustart ohne Checkmk: Auftrag ohne Downtime", a.set_downtime === false, JSON.stringify(a));
+      a = await neustart(frei, true);
+      check("Neustart, Host nicht verknuepft: Zeile verborgen, Haken aus",
+            el("rbDtRow").style.display === "none" && el("rbDowntime").checked === false);
+      check("Neustart, Host nicht verknuepft: Hinweis auf fehlende Verknuepfung",
+            el("rbWarn").innerHTML.indexOf(api.t("reboot.no_link")) >= 0, el("rbWarn").innerHTML);
+      check("Neustart, Host nicht verknuepft: Auftrag ohne Downtime", a.set_downtime === false);
+      a = await neustart(verknuepft, true);
+      check("Neustart, verknuepft: Zeile sichtbar, Haken an",
+            el("rbDtRow").style.display !== "none" && el("rbDowntime").checked === true);
+      check("Neustart, verknuepft: Auftrag mit Downtime", a.set_downtime === true);
+
+      if (typeof api.editHost === "function") {
+        const plane = async (host, angebunden) => {
+          api.setHosts([verknuepft, frei]);
+          api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: angebunden });
+          api.editHost(host.id);
+          el("plWhen").value = "2099-01-01T03:00";
+          auftraege.length = 0;
+          await el("plSet").onclick();
+          return auftraege[0] || {};
+        };
+        a = await plane(verknuepft, false);
+        check("Zeitplan ohne Checkmk: Haken aus, Hinweis leer",
+              el("plDowntime").checked === false && el("plHint").innerHTML === "", el("plHint").innerHTML);
+        check("Zeitplan ohne Checkmk: Auftrag ohne Downtime", a.set_downtime === false, JSON.stringify(a));
+        a = await plane(frei, true);
+        check("Zeitplan, Host nicht verknuepft: Zeile verborgen, Auftrag ohne Downtime",
+              el("plDtRow").style.display === "none" && a.set_downtime === false, JSON.stringify(a));
+        a = await plane(verknuepft, true);
+        check("Zeitplan, verknuepft: Zeile sichtbar, Auftrag mit Downtime",
+              el("plDtRow").style.display !== "none" && a.set_downtime === true, JSON.stringify(a));
+      } else check("editHost ist exportiert", false);
+
+      // Sammel-Neustart eines Bereichs
+      api.setAreas([{ id: 7, name: "B7", downtime_minutes: 30, checkmk_hosts: ["x"] }]);
+      for (const angebunden of [false, true]) {
+        api.setHosts([{ ...verknuepft, area_id: 7, reboot_required: true }]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: angebunden });
+        auftraege.length = 0;
+        await api.rebootArea(7);
+        check(`Bereichs-Neustart ${angebunden ? "mit" : "ohne"} Checkmk: set_downtime ${angebunden}`,
+              auftraege.length === 1 && auftraege[0].set_downtime === angebunden,
+              JSON.stringify(auftraege));
+      }
+
+      // Trennen in den Einstellungen
+      const meldungen = [];
+      const altAppend = document.body.appendChild;
+      document.body.appendChild = (e) => { meldungen.push(e.textContent); };
+      try {
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+        document.body.classList.remove("ohne-cmk");
+        meAntwort = { username: "admin", is_admin: true, checkmk_angebunden: false };
+        meAbrufe = 0;
+        el("cUrl").value = "  ";
+        await el("cSave").onclick();
+        check("Trennen meldet 'getrennt', nicht 'verbunden'",
+              meldungen.includes(api.t("msg.cmk_disconnected"))
+              && !meldungen.includes(api.t("msg.cmk_connected")), meldungen.join(" | "));
+        check("nach dem Speichern wird /me neu gelesen und ausgeblendet",
+              meAbrufe >= 1 && document.body.classList.contains("ohne-cmk"), meAbrufe);
+      } finally {
+        document.body.appendChild = altAppend;
+      }
+    } finally {
+      global.fetch = altFetch; global.confirm = altConfirm;
+    }
+
+    for (const sprache of ["de", "en"]) {
+      api.setzeSprache(sprache);
+      const text = api.t("msg.cmk_disconnected");
+      check(`msg.cmk_disconnected (${sprache}) ist uebersetzt`,
+            text && text !== "msg.cmk_disconnected", text);
     }
     api.setzeSprache("de");
   }
