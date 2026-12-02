@@ -4,7 +4,7 @@
 
 **Goal:** Ohne angebundenes Checkmk verschwinden alle Checkmk-Bedienelemente; leere URL beim Speichern trennt Checkmk.
 
-**Architecture:** Das Backend meldet `checkmk_angebunden` in `/api/v1/me` und loescht beim Speichern mit leerer URL alle `cmk_*`-Einstellungen. Die Oberflaeche setzt danach eine Klasse `ohne-cmk` am `body`; CSS blendet alle mit `nur-cmk` markierten Stellen aus. Neustart-Auftraege schicken ohne Checkmk `set_downtime: false` (das Backend macht daraus `skip_downtime`). Die Neustart-Freigabe im Backend bleibt unveraendert.
+**Architecture:** Das Backend meldet `checkmk_angebunden` in `/api/v1/me` und loescht beim Speichern mit leerer URL alle `cmk_*`-Einstellungen. Die Oberflaeche setzt danach eine Klasse `ohne-cmk` am `body`; CSS blendet alle mit `nur-cmk` markierten Stellen aus. Neustart-Auftraege schicken ohne Checkmk `set_downtime: false` (das Backend macht daraus `skip_downtime`). Geplante Patch-Neustarts ohne Checkmk-Ziel laufen kuenftig ohne Downtime (Task 3); Handauftraege bleiben wie sie sind.
 
 **Tech Stack:** FastAPI/SQLModel (backend/main.py), Vanilla-JS (frontend/app.js, index.html, i18n.js), Tests: Python-HTTP-Reihen gegen das Testbackend, Node-Frontendtest mit DOM-Attrappe.
 
@@ -15,7 +15,7 @@
 - Feldname in `/api/v1/me`: `checkmk_angebunden` (bool). Wahr genau dann, wenn `get_checkmk(session) is not None`.
 - Trennen: `POST /api/v1/checkmk/config` mit `payload.url.strip() == ""` loescht die Setting-Zeilen `cmk_url`, `cmk_site`, `cmk_user`, `cmk_secret`, `cmk_verify_ssl`; Audit-Aktion `checkmk.getrennt`; Antwort `{"configured": False}`. Admin-Pflicht und die Pruefung `is_configured()` (500 ohne `CO37_SECRET_KEY`) stehen weiter davor.
 - `checkmk_hosts` an Hosts und Bereichen wird beim Trennen NICHT angefasst.
-- Backend-Neustartfreigabe (`agent_pre_reboot`, Zeilen um 3745-3790) bleibt unveraendert.
+- Backend-Neustartfreigabe (`agent_pre_reboot`) aendert sich nur fuer Auftraege mit `params.scheduled` (Task 3); Handauftraege bleiben unveraendert.
 - Der Reiter Checkmk in den Einstellungen (`tabCmk`) bleibt immer sichtbar.
 - Klasse am body: `ohne-cmk`; Markierungsklasse: `nur-cmk`.
 - i18n-Schluessel neu: `msg.cmk_disconnected` - en "Checkmk disconnected", de "Checkmk getrennt"; in jeder Sprache, die `I18N` fuehrt.
@@ -116,6 +116,31 @@ Expected: keine FEHLER, Gesamtzahl hoeher als 3170.
 
 - [ ] **Step 6: Commit** `Oberflaeche: Checkmk-Stellen nur bei angebundenem Checkmk`
 
-## Offen fuer Mike (nicht Teil dieses Plans)
+### Task 3: Automatischer Neustart nach geplantem Patch ohne Checkmk-Ziel
 
-- Hinweis `plan.reboot_no_link_hint` im Reiter "Update planen" nennt Checkmk und bleibt stehen: ohne Checkmk-Verknuepfung lehnt das Backend den automatischen Neustart nach einem geplanten Patch ab. Das ist eine Backend-Regel, kein Anzeigethema.
+**Files:**
+- Modify: `backend/main.py` (`agent_pre_reboot`, nach dem `skip_downtime`-Zweig ~3745)
+- Modify: `frontend/app.js` (`upRebootHint` in `editHost`), `frontend/i18n.js` (`plan.reboot_no_link_hint` in allen Sprachen)
+- Create: `tests/neustart-ohne-checkmk-test.py` (In-Prozess wie `tests/agent-stand-test.py`: eigene DB per `CO37_DB`, `CO37_SECRET_KEY`, `starlette.testclient.TestClient(main.app)`, Host per Enroll + Freigabe, Auftrag direkt in die DB)
+- Modify: `run-tests.sh` (Reihe `neustart-ohne-checkmk`), `tests/frontend-test.js`
+
+**Interfaces:**
+- Consumes: `get_checkmk`, `has_downtime_target` (vorhanden); `cmkAngebunden()` aus Task 2.
+
+- [ ] **Step 1: Failing tests** (`tests/neustart-ohne-checkmk-test.py`; Host mit `auto_reboot`/Wartungsfenster so, dass Richtlinie und Fenster passieren; Auftrag `JobType.patch`, `params={"scheduled": True, "reboot_if_needed": True, "downtime_minutes": 30}`; Aufruf `POST /api/v1/agent/pre-reboot?job_id=<id>` mit `X-Agent-Token`)
+- ohne Checkmk-Einstellungen: `approved is True`, `downtime_set is False`, Auftragsprotokoll enthaelt "kein Checkmk angebunden".
+- ohne Checkmk, Host mit `checkmk_hosts=["x"]` (Rest nach Trennen): ebenfalls freigegeben.
+- Checkmk-Einstellungen vollstaendig (Secret verschluesselt), Host ohne Verknuepfung: `approved is True`, Protokoll "keine Checkmk-Verknuepfung".
+- Bereichsauftrag (`source_area_id` auf Bereich ohne Verknuepfung, Checkmk angebunden): freigegeben.
+- Gegenprobe Handauftrag: `params={"manual": True, "downtime_minutes": 30}` ohne `allow_without_downtime`, Checkmk angebunden, Host ohne Verknuepfung -> `approved is False` (unveraendert).
+- Gegenprobe Ziel vorhanden: Checkmk angebunden, Host mit `checkmk_hosts=["x"]`, `main.downtime_targets` per Ersatzfunktion `CheckmkError` werfen lassen -> `approved is False` (unveraendert).
+
+Frontend-Test: `editHost` ohne Checkmk -> `upRebootHint` ohne Checkmk-Text; mit Checkmk ohne Verknuepfung -> Text von `plan.reboot_no_link_hint`, der nicht mehr "unterbleibt" bzw. "does not happen" enthaelt.
+
+- [ ] **Step 2: Rot** - `./run-tests.sh neustart-ohne-checkmk`, `./run-tests.sh frontend`; Expected: FEHLER bei den Freigaben bzw. beim Hinweis.
+
+- [ ] **Step 3: Implementieren** - in `agent_pre_reboot` direkt nach dem `skip_downtime`-Zweig: ist `job.params.get("scheduled")` wahr und `get_checkmk(session) is None` bzw. `not has_downtime_target(dt_source)`, Protokollzeile anhaengen, commit, `{"approved": True, "downtime_set": False, "reason": ...}` zurueck. `get_checkmk` dabei nur einmal aufrufen und das Ergebnis weiterverwenden, wo der bestehende Code es danach braucht. Frontend: `upRebootHint` ohne Checkmk nur den Wartungsfenster-Teil; Texte `plan.reboot_no_link_hint` neu: de "Ohne Checkmk-Verknüpfung wird ohne Downtime neu gestartet. Das Monitoring schlägt beim Neustart Alarm.", en "Without a Checkmk link the restart happens without a downtime. The monitoring will raise an alarm during the restart."
+
+- [ ] **Step 4: Gruen** - beide Reihen, dann `./run-tests.sh reboot-report` und der Gesamtlauf; Expected: ohne FEHLER.
+
+- [ ] **Step 5: Commit** `Geplanter Patch: Neustart ohne Checkmk-Ziel ohne Downtime freigeben`

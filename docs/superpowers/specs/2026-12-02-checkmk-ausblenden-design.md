@@ -35,10 +35,33 @@ URL in den Einstellungen leeren und speichern.
   Stellen erscheinen/verschwinden ohne Neuladen. Meldung nach dem Trennen
   "Checkmk getrennt", nicht "verbunden".
 
+### Automatischer Neustart nach geplantem Patch (Nachtrag)
+
+Bisher lehnt `agent_pre_reboot` den Neustart eines Patch-Auftrags aus dem
+Zeitplan (`params.scheduled`, Host- und Bereichszeitplan) ab, wenn kein
+Downtime-Ziel besteht - ohne Checkmk startet also nie ein Host nach einem
+geplanten Patch neu. Neu, nur fuer Auftraege mit `params.scheduled`:
+
+- Kein Checkmk angebunden (`get_checkmk() is None`) -> Freigabe ohne
+  Downtime, Protokoll "Neustart ohne Downtime (kein Checkmk angebunden)".
+- Checkmk angebunden, aber Host bzw. Bereich ohne Downtime-Ziel
+  (`has_downtime_target()` falsch) -> Freigabe ohne Downtime, Protokoll
+  "Neustart ohne Downtime (keine Checkmk-Verknuepfung)". Begruendung:
+  Hosts einer Testumgebung stehen oft nicht in Checkmk.
+- Checkmk angebunden UND Ziel vorhanden: wie bisher. Schlaegt das Abrufen
+  oder Setzen der Downtime fehl, wird nicht neu gestartet.
+- Richtlinie und Wartungsfenster greifen unveraendert vor dieser Stelle.
+- `scheduled` setzt nur das Backend (Weisse Liste `ERLAUBTE_PARAMS`), ein
+  Aufrufer kann die Regel nicht selbst ausloesen.
+- Die Hinweise `plan.reboot_no_link_hint` (Reiter "Update planen") sagen
+  bisher "der Neustart unterbleibt". Ohne Checkmk entfaellt der Hinweis,
+  mit Checkmk ohne Verknuepfung lautet er: Neustart ohne Downtime, das
+  Monitoring schlaegt Alarm.
+
 ## Nicht-Ziele
 
 - Kein eigener Trennen-Knopf.
-- Keine Aenderung an der Neustart-Freigabe im Backend.
+- Keine Aenderung an der Freigabe fuer Neustarts von Hand.
 - Der Reiter Checkmk in den Einstellungen bleibt immer sichtbar.
 
 ## Anti-Ziele
