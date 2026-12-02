@@ -75,4 +75,11 @@ Files: `README.md`.
 - [ ] Absatz TLS-Rueckfall und Abschluss bei unlesbarem Aufgabenzustand. Commit `README: TLS-Rueckfall und Abschluss der Installation`.
 
 ### Task 10: Messung auf dem Windows-Testhost
-- [ ] Teststand bauen (Version ueber 0.52.3, nicht veroeffentlichen), MSI auf OPS01, auf OPS01 einspielen, auf dem Windows-Testhost: Aufgabe mit Akku-Einstellungen (`Get-ScheduledTask`), Upgrade, Reparatur, Ablehnung eines aelteren MSI, gesperrtes MSI beim Aufraeumen. Ergebnisse in den Plan.
+- [x] Teststand 0.52.4 (Zweig `teststand-0.52.4`, Stempel `3b9bc17`, nicht veroeffentlicht), MSI auf OPS01 gebaut (`2a90c963...`), signiert und per Upload eingespielt; der Watcher hat das signierte MSI uebernommen (SHA-256 gleich dem Bau). Gemessen am 2026-12-02:
+  - Upgrade 0.52.1 -> 0.52.4 bei fehlender `cacert.pem` und gesperrtem Altpaket im Ordner (Auftrag 5512): `done`, `upgrade`; Registry `["0.52.4"]`; `cacert.pem` zurueck; Laufzeit "ok", `rueckfall: false` (N8).
+  - Aufgabe waehrend der Installation: SYSTEM, `RunLevel=Highest`, `DisallowStartIfOnBatteries=False`, `StopIfGoingOnBatteries=False`, msiexec aus `C:\WINDOWS\System32`, Pfad mit Leerzeichen vollstaendig (N1, N5).
+  - Gesperrtes Altpaket: beim Start und beim Aufraeumen nur protokolliert (WinError 32), Installation und Bericht liefen (I1, N2).
+  - Agent 0.52.9, MSI 0.52.4 (Auftrag 5513): `failed` mit "Paket 0.52.4 ist aelter als der laufende Agent 0.52.9", nichts angelegt (K4).
+  - Reparatur bei gleicher Fassung (Auftrag 5514): `done`, `reparatur`, `cacert.pem` gleich der Sicherung, kein Systemneustart.
+  - Nicht live gemessen, durch Pruefreihen belegt: K2, K5, N3, N4, N6, N7, Review M1-M6.
+- [x] Nebenbei auf OPS01 die Messung aus Paket 1 (Linux): Schalter an, Patchlauf 5515 entfernt genau `linux-image-6.12.43`, behaelt 6.12.118 (laufend) und 6.12.94; fehlerhafte Quellzeile -> Scan 5516 `failed`, Host markiert, neues Checkmk-Plugin WARN bei "CO-37 Agent Updates" und in der Sammelsicht; nach Entfernen der Zeile Scan 5517 `done`, Markierung weg. Die unter `/usr/lib/check_mk_agent/local/` installierte Kopie des Plugins ist alt und muss nach dem Release neu installiert werden.
