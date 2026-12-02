@@ -640,6 +640,23 @@ Originalnamen: `msiexec /i co37-agent-<version>.msi REINSTALL=ALL
 REINSTALLMODE=a /qn REBOOT=ReallySuppress`. Nicht `/fa` — dabei geht
 `REBOOT` verloren, und der Host startet neu.
 
+**Die Installationsaufgabe** heißt `CO37Installation`, liegt im Wurzelordner
+der Aufgabenplanung und läuft als SYSTEM. Sie startet auch im Akkubetrieb
+und wird beim Umschalten auf Akku nicht beendet. Der Agent beendet sich,
+während sie läuft, und schließt den Auftrag beim nächsten Start ab. Ist der
+Zustand der Aufgabe dann nicht lesbar, geschieht zunächst nichts; der
+Abschluss wird beim nächsten Start des Agenten nachgeholt. Ein MSI, das älter ist als der laufende Agent, wird
+nicht installiert, und die installierte Fassung liest der Agent aus der
+Registry (Eintrag *CO-37 Agent* unter *Programme und Features*).
+
+**Der Rückfall auf den Zertifikatsspeicher** greift bei jedem Fehler beim
+TLS-Aufbau, der auf ein unbrauchbares Zertifikatsbündel deutet, und
+wiederholt die Anfrage genau einmal. Vertraut wird dann faktisch dem
+mitgelieferten Bündel oder dem Zertifikatsspeicher von Windows — ein über
+`REQUESTS_CA_BUNDLE` gesetztes Bündel wird im Rückfall nicht benutzt. Die
+Prüfung des Serverzertifikats bleibt dabei an. Sobald eine Anfrage wieder
+über das Bündel durchgeht, meldet der Host keinen Rückfall mehr.
+
 ---
 
 # System aktualisieren
