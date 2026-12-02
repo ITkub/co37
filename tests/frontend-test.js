@@ -240,6 +240,9 @@ const EXPORTS = "\nreturn { loadAgentsTab, loadCmk, loadCmkForm, copy, fmtSize, 
   + "getEditAreaId: () => EDIT_AREA_ID, getAreas: () => AREAS, renderAreaHead, renderUnit, "
   + "setLastAction: (o) => { LAST_ACTION = o; }, removeArea, t, fmtTime, "
   + "bundledNote, bundledDiffText, laufzeitNote, laufzeitDiffText, "
+  + "loadKernelAufraeumen: typeof loadKernelAufraeumen !== 'undefined' ? loadKernelAufraeumen : null, "
+  + "kernelAufraeumenKlick: typeof kernelAufraeumenKlick !== 'undefined' ? kernelAufraeumenKlick : null, "
+  + "kernelSchalterZeigen: typeof kernelSchalterZeigen !== 'undefined' ? kernelSchalterZeigen : null, "
   + "LAUFZEIT_VON_HAND, sammelAuftraege, "
   + "sammelMeldung: typeof sammelMeldung !== 'undefined' ? sammelMeldung : null, "
   + "scanAll, scanPatchAll, "
@@ -2235,6 +2238,132 @@ global.setTimeout = origSetTimeout;
     api.setzeSprache("de");
   } else {
     check("brauchtPaket() und installAll() sind exportiert", false);
+  }
+
+
+  // --- Kernel aufraeumen (Release B) ---------------------------------
+  console.log("=== Kernel aufraeumen: Oberflaeche ===");
+  {
+    check("Host-Dialog traegt Zeile und Schalter",
+          html.indexOf('id="hKernelRow"') >= 0 && html.indexOf('id="hKernel"') >= 0);
+    check("globaler Schalter und Zaehler stehen in den Einstellungen",
+          html.indexOf('id="kaGlobal"') >= 0 && html.indexOf('id="kaZahl"') >= 0);
+    const ka = html.indexOf('id="kaGlobal"');
+    const abschnitte = [...html.slice(0, ka).matchAll(/<div class="section( [^"]*)?">/g)];
+    const letzter = abschnitte.length ? abschnitte[abschnitte.length - 1][0] : "";
+    check("der globale Schalter sitzt in einem admin-only-Abschnitt",
+          /admin-only/.test(letzter), letzter);
+    check("Speichern schickt kernel_aufraeumen mit",
+          /kernel_aufraeumen:\s*hKernel\.checked/.test(appjs));
+    check("beim Oeffnen der Einstellungen wird der Stand geladen",
+          /loadRollout\(\);[^\n]*|loadKernelAufraeumen\(\)/.test(appjs)
+          && appjs.indexOf("loadKernelAufraeumen()") >= 0);
+    check("Hostnamen aus der Markierung gehen durch esc()",
+          !/pruefung_fehlgeschlagen[^\n]*\$\{h\.hostname\}/.test(appjs));
+
+    if (typeof api.kernelSchalterZeigen === "function") {
+      const zeile = el("hKernelRow"), haken = el("hKernel");
+      api.kernelSchalterZeigen({ kernel_aufraeumen_moeglich: true, kernel_aufraeumen: true });
+      check("moeglich === true: Zeile sichtbar, Haken uebernommen",
+            zeile.style.display !== "none" && haken.checked === true, zeile.style.display);
+      for (const wert of [false, null, undefined]) {
+        api.kernelSchalterZeigen({ kernel_aufraeumen_moeglich: wert, kernel_aufraeumen: true });
+        check("moeglich = " + wert + ": Zeile verborgen", zeile.style.display === "none");
+      }
+    } else check("kernelSchalterZeigen ist exportiert", false);
+
+    // Markierung an der Hostzeile
+    const basis = { id: 1, hostname: "web-01", os_type: "linux", approval_state: "approved",
+                    last_seen: new Date().toISOString(), updates_available: 3 };
+    api.setzeSprache("de");
+    const mit = api.renderUnit({ ...basis, pruefung_fehlgeschlagen: true }, 0, true);
+    const ohne = api.renderUnit({ ...basis, pruefung_fehlgeschlagen: false }, 0, true);
+    check("Hostzeile mit fehlgeschlagener Pruefung traegt die Markierung",
+          mit.indexOf("pruefung-fehlt") >= 0 && ohne.indexOf("pruefung-fehlt") < 0);
+    check("Markierung ist beschriftet (kein Schluessel sichtbar)",
+          mit.indexOf("note.") < 0 && mit.indexOf("list.") < 0
+          && mit.indexOf("Prüfung fehlgeschlagen") >= 0);
+
+    // globaler Schalter
+    if (typeof api.loadKernelAufraeumen === "function"
+        && typeof api.kernelAufraeumenKlick === "function") {
+      const altFetch = global.fetch, altConfirm = global.confirm;
+      let stand = { an: false, faehig: 3, eingeschaltet: 1, aus: ["alpha", "beta"], vorgabe: false };
+      const log = [];
+      global.fetch = async (url, opts = {}) => {
+        const m = opts.method || "GET";
+        log.push(m + " " + String(url).replace(/^https?:\/\/[^/]+/, "")
+                 + (opts.body ? " " + opts.body : ""));
+        if (m === "POST" && /kernel-aufraeumen$/.test(url)) {
+          const an = JSON.parse(opts.body).an;
+          stand = an ? { an: true, faehig: 3, eingeschaltet: 3, aus: [], vorgabe: true }
+                     : { an: false, faehig: 3, eingeschaltet: 0, aus: ["alpha","beta","gamma"], vorgabe: false };
+        }
+        const koerper = /kernel-aufraeumen/.test(url) ? stand
+                      : /\/api\/v1\/hosts$/.test(url) ? [] : {};
+        return { ok: true, status: 200, json: async () => koerper, text: async () => "" };
+      };
+      const fragen = [];
+      const posts = () => log.filter(z => /^POST .*kernel-aufraeumen/.test(z));
+      try {
+        await api.loadKernelAufraeumen();
+        check("teilweise an: Haken aus, Zaehler 1 von 3",
+              el("kaGlobal").checked === false && /1.*3/.test(el("kaZahl").textContent),
+              el("kaZahl").textContent);
+        check("Zaehler ist deutsch formuliert",
+              /1 von 3 Hosts/.test(el("kaZahl").textContent), el("kaZahl").textContent);
+
+        // Haken setzen, abgelehnt
+        log.length = 0;
+        global.confirm = (txt) => { fragen.push(txt); return false; };
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("Setzen mit ausgeschalteten Hosts fragt mit Namen",
+              fragen.length === 1 && fragen[0].indexOf("alpha") >= 0
+              && fragen[0].indexOf("beta") >= 0
+              && fragen[0].indexOf("Wenn der Haken für alle gesetzt wird") === 0, fragen[0]);
+        check("abgelehnt: nichts gesendet, Haken zurueck",
+              posts().length === 0 && el("kaGlobal").checked === false, log.join(" | "));
+
+        // Haken setzen, bestaetigt
+        log.length = 0; fragen.length = 0;
+        global.confirm = (txt) => { fragen.push(txt); return true; };
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("bestaetigt: POST {an:true}",
+              posts().length === 1 && /"an":true/.test(posts()[0]), log.join(" | "));
+        check("danach wird die Hostliste neu geladen",
+              log.some(z => /^GET .*\/api\/v1\/hosts$/.test(z)), log.join(" | "));
+        check("alle an: Haken gesetzt, kein 'von' mehr",
+              el("kaGlobal").checked === true && !/von/.test(el("kaZahl").textContent),
+              el("kaZahl").textContent);
+
+        // alle an: Setzen ohne ausgeschaltete Hosts braucht keine Rueckfrage
+        // Entfernen ohne Rueckfrage
+        log.length = 0; fragen.length = 0;
+        el("kaGlobal").checked = false;
+        await api.kernelAufraeumenKlick();
+        check("Entfernen fragt nicht und sendet POST {an:false}",
+              fragen.length === 0 && posts().length === 1 && /"an":false/.test(posts()[0]),
+              log.join(" | "));
+        check("Hostliste wird auch danach neu geladen",
+              log.some(z => /^GET .*\/api\/v1\/hosts$/.test(z)));
+      } finally {
+        global.fetch = altFetch; global.confirm = altConfirm;
+      }
+    } else check("loadKernelAufraeumen und kernelAufraeumenKlick sind exportiert", false);
+
+    for (const sprache of ["de", "en"]) {
+      api.setzeSprache(sprache);
+      for (const k of ["host.kernel_aufraeumen", "host.kernel_aufraeumen_hint",
+                       "settings.kernel.title", "settings.kernel.label",
+                       "settings.kernel.hint", "settings.kernel.zahl",
+                       "ask.kernel_alle", "note.pruefung_fehlt", "note.pruefung_fehlt_hint"]) {
+        const text = api.t(k, { anzahl: 1, von: 3, hosts: "x" });
+        check(`${k} (${sprache}) ist uebersetzt`, text && text !== k, text);
+      }
+    }
+    api.setzeSprache("de");
   }
 
   console.log(`\nFehler: ${fails}`);

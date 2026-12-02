@@ -587,6 +587,8 @@ dialog#dlgSettings .hint{max-width:78ch}
       <div class="hint" data-i18n="plan.grace_hint">The grace period keeps a host that was switched off at the scheduled time from patching later during working hours. Once it has passed, the appointment is skipped.</div>
       <label class="check" data-i18n="plan.auto_reboot"><input type="checkbox" id="upReboot"> Restart automatically when required</label>
       <div class="hint" id="upRebootHint"></div>
+      <label class="check" id="hKernelRow" style="display:none" data-i18n="host.kernel_aufraeumen"><input type="checkbox" id="hKernel"> Remove old kernels</label>
+      <div class="hint" id="hKernelHint" data-i18n="host.kernel_aufraeumen_hint">Old kernel versions are removed after patching. The running kernel and one waiting for a restart are never removed. Only offered on hosts that can do this.</div>
       <div class="section">
         <div class="vrow"><span data-i18n="plan.next">Next appointment</span><b id="upNext">—</b></div>
         <div class="vrow"><span data-i18n="plan.last">Last run</span><b id="upLast">—</b></div>
@@ -786,6 +788,12 @@ dialog#dlgSettings .hint{max-width:78ch}
         <div class="hint" data-i18n="settings.agents.windows_hint">Download the MSI, copy it to the target system, then in a command prompt as Administrator:</div>
         <div class="token" id="cmdWin"></div>
         <button id="copyWin" style="align-self:flex-start" data-i18n="settings.agents.copy_cmd2">Copy command</button>
+      </div>
+
+      <div class="section admin-only">
+        <div class="section-title" data-i18n="settings.kernel.title">Kernel cleanup</div>
+        <label class="check"><input type="checkbox" id="kaGlobal"> <span data-i18n="settings.kernel.label">Remove old kernels on all hosts</span> <span class="state" id="kaZahl"></span></label>
+        <div class="hint" data-i18n="settings.kernel.hint">The setting that counts is always the one on the host. The tick here only sets or clears it on all capable hosts.</div>
       </div>
 
       <div class="section">

@@ -921,6 +921,7 @@ function renderUnit(h, i, admin, level = 0){
         <div class="hostname">${esc(h.display_name || h.hostname)}</div>
         <div class="sub">${esc(h.hostname)}${notes.length ? " · " + esc(notes.join(" · ")) : ""}</div>
         ${letzteAktion ? `<div class="lastaction">${esc(letzteAktion)}</div>` : ""}
+        ${h.pruefung_fehlgeschlagen ? `<div class="sub"><span class="chip warn pruefung-fehlt" title="${esc(t("note.pruefung_fehlt_hint"))}">${esc(t("note.pruefung_fehlt"))}</span></div>` : ""}
       </div>
       <div class="os">${h.os_type || "—"}</div>
       <div class="updates"><span class="chip ${upd?"warn":"zero"}">${upd}</span></div>
@@ -1717,6 +1718,7 @@ function editHost(id){
   upTime.value = h.patch_time || "03:00";
   upGrace.value = h.patch_grace_hours || 4;
   upReboot.checked = !!h.patch_auto_reboot;
+  kernelSchalterZeigen(h);
   document.getElementById("upNext").textContent = h.next_patch_run
     ? fmtTime(h.next_patch_run) : "—";
   document.getElementById("upLast").textContent = h.last_patch_run
@@ -1813,6 +1815,18 @@ document.getElementById("plSet").onclick = async () => {
   toast(t("msg.reboot_scheduled"));
 };
 
+/**
+ * Zeigt den Host-Schalter "Alte Kernel aufraeumen" nur an Hosts, die es
+ * koennen (kernel_aufraeumen_moeglich === true). null heisst "noch nicht
+ * ermittelt", false "kann es nicht" - beides bleibt verborgen.
+ */
+function kernelSchalterZeigen(h){
+  const sichtbar = h.kernel_aufraeumen_moeglich === true;
+  hKernelRow.style.display = sichtbar ? "" : "none";
+  document.getElementById("hKernelHint").style.display = sichtbar ? "" : "none";
+  hKernel.checked = sichtbar && !!h.kernel_aufraeumen;
+}
+
 document.getElementById("hSave").onclick = async () => {
   if (upEnabled.checked && (!PATCH_DAYS.size || !upTime.value)){
     toast(t("msg.need_day_time"), true); return;
@@ -1828,7 +1842,10 @@ document.getElementById("hSave").onclick = async () => {
     patch_days: [...PATCH_DAYS],
     patch_time: upTime.value || null,
     patch_auto_reboot: upReboot.checked,
-    patch_grace_hours: parseInt(upGrace.value) || 4
+    patch_grace_hours: parseInt(upGrace.value) || 4,
+    // Nur mitschicken, wo der Schalter zu sehen war: an einem Host, der es
+    // nicht kann, gibt es nichts zu setzen.
+    ...(hKernelRow.style.display !== "none" ? { kernel_aufraeumen: hKernel.checked } : {})
   });
   document.getElementById("dlgHost").close();
   await load();
@@ -1921,7 +1938,7 @@ document.getElementById("btnSettings").onclick = () => {
   // Die Routen dahinter sind ohnehin auf Administratoren beschraenkt -
   // aufrufen wuerde nur 403 erzeugen und den Dialog mit Fehlern fuellen.
   if (isAdmin){
-    loadAgentsTab(); loadUpdate(); loadCmkForm(); loadRollout(); loadBuildStatus();
+    loadAgentsTab(); loadUpdate(); loadCmkForm(); loadRollout(); loadKernelAufraeumen(); loadBuildStatus();
     loadUsers(); loadAudit(); loadProxy(); loadAreasTab(); loadSyslog();
     loadMfaPolicy();
   }
@@ -2190,6 +2207,44 @@ document.getElementById("pkgBuild").onclick = async () => {
   toast(t("msg.build_requested"));
   loadBuildStatus();
 };
+
+/* ---------- Kernel aufraeumen (globaler Schalter) ---------- */
+let KA_STAND = null;
+
+async function loadKernelAufraeumen(){
+  let r;
+  try { r = await api("GET", "/api/v1/kernel-aufraeumen"); } catch(e){ return; }
+  KA_STAND = r;
+  kaGlobal.checked = !!r.an;
+  // Ohne faehigen Host gibt es nichts zu schalten.
+  kaGlobal.disabled = !r.faehig;
+  kaZahl.textContent = (r.faehig && r.eingeschaltet < r.faehig)
+    ? t("settings.kernel.zahl", { anzahl: r.eingeschaltet, von: r.faehig }) : "";
+}
+
+async function kernelAufraeumenKlick(){
+  const an = kaGlobal.checked;
+  // Setzen, obwohl einzelne Hosts bewusst aus sind: erst sagen, welche
+  // dabei wieder angehen. Abbrechen stellt den Haken zurueck.
+  if (an && KA_STAND && KA_STAND.aus && KA_STAND.aus.length){
+    if (!confirm(t("ask.kernel_alle", { hosts: KA_STAND.aus.join(", ") }))){
+      kaGlobal.checked = false;
+      return;
+    }
+  }
+  try {
+    KA_STAND = await api("POST", "/api/v1/kernel-aufraeumen", { an });
+  } catch(e){
+    await loadKernelAufraeumen();
+    return;
+  }
+  await loadKernelAufraeumen();
+  // Die Host-Schalter hängen daran - die Liste muss den neuen Stand zeigen.
+  await load();
+  toast(t("msg.saved"));
+}
+
+document.getElementById("kaGlobal").onchange = kernelAufraeumenKlick;
 
 /* ---------- Agent-Updates ---------- */
 const RO_STATE = {
