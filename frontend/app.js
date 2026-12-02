@@ -2225,9 +2225,15 @@ async function loadKernelAufraeumen(){
 async function kernelAufraeumenKlick(){
   const an = kaGlobal.checked;
   // Setzen, obwohl einzelne Hosts bewusst aus sind: erst sagen, welche
-  // dabei wieder angehen. Abbrechen stellt den Haken zurueck.
-  if (an && KA_STAND && KA_STAND.aus && KA_STAND.aus.length){
-    if (!confirm(t("ask.kernel_alle", { hosts: KA_STAND.aus.join(", ") }))){
+  // dabei wieder angehen. Der Dialog kann lange offen sein - die Namen
+  // kommen deshalb frisch vom Server, nicht vom Oeffnen. Scheitert das
+  // Abrufen, wird nichts gesendet und der Haken zurueckgestellt.
+  if (an){
+    let frisch;
+    try { frisch = await api("GET", "/api/v1/kernel-aufraeumen"); }
+    catch(e){ kaGlobal.checked = false; return; }
+    if (frisch.aus && frisch.aus.length
+        && !confirm(t("ask.kernel_alle", { hosts: frisch.aus.join(", ") }))){
       kaGlobal.checked = false;
       return;
     }

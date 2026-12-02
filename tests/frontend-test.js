@@ -2290,8 +2290,13 @@ global.setTimeout = origSetTimeout;
       const altFetch = global.fetch, altConfirm = global.confirm;
       let stand = { an: false, faehig: 3, eingeschaltet: 1, aus: ["alpha", "beta"], vorgabe: false };
       const log = [];
+      let getFehlt = false;
       global.fetch = async (url, opts = {}) => {
         const m = opts.method || "GET";
+        if (getFehlt && m === "GET" && /kernel-aufraeumen/.test(url)) {
+          log.push("GET (fehlgeschlagen) kernel-aufraeumen");
+          return { ok: false, status: 500, json: async () => ({}), text: async () => "x" };
+        }
         log.push(m + " " + String(url).replace(/^https?:\/\/[^/]+/, "")
                  + (opts.body ? " " + opts.body : ""));
         if (m === "POST" && /kernel-aufraeumen$/.test(url)) {
@@ -2338,7 +2343,36 @@ global.setTimeout = origSetTimeout;
               el("kaGlobal").checked === true && !/von/.test(el("kaZahl").textContent),
               el("kaZahl").textContent);
 
-        // alle an: Setzen ohne ausgeschaltete Hosts braucht keine Rueckfrage
+        // Der Dialog war lange offen: inzwischen ist ein anderer Host aus.
+        stand = { an: false, faehig: 3, eingeschaltet: 2, aus: ["alpha"], vorgabe: false };
+        await api.loadKernelAufraeumen();
+        stand = { an: false, faehig: 3, eingeschaltet: 2, aus: ["gamma"], vorgabe: false };
+        log.length = 0; fragen.length = 0;
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("Hinweis nennt die frisch geholten Hosts, nicht die vom Oeffnen",
+              fragen.length === 1 && fragen[0].indexOf("gamma") >= 0
+              && fragen[0].indexOf("alpha") < 0, fragen[0]);
+        // Inzwischen sind alle an: keine Rueckfrage, direkt senden.
+        stand = { an: false, faehig: 3, eingeschaltet: 3, aus: [], vorgabe: false };
+        await api.loadKernelAufraeumen();
+        stand = { an: false, faehig: 3, eingeschaltet: 3, aus: [], vorgabe: false };
+        log.length = 0; fragen.length = 0;
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("frisch keine ausgeschalteten Hosts: ohne Rueckfrage POST",
+              fragen.length === 0 && posts().length === 1, log.join(" | "));
+        // Frisches GET scheitert: Haken zurueck, nichts senden.
+        log.length = 0; fragen.length = 0;
+        getFehlt = true;
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        getFehlt = false;
+        check("frisches GET scheitert: Haken zurueck, nichts gesendet",
+              el("kaGlobal").checked === false && posts().length === 0
+              && fragen.length === 0, log.join(" | "));
+        await api.loadKernelAufraeumen();
+
         // Entfernen ohne Rueckfrage
         log.length = 0; fragen.length = 0;
         el("kaGlobal").checked = false;
