@@ -1581,10 +1581,16 @@ UP = (r'"C:\Windows\System32\msiexec.exe" /i '
 REP = (r'"C:\Windows\System32\msiexec.exe" /i '
        rf'"{ORDNER_W}\co37-agent-0.52.0.msi" REINSTALL=ALL REINSTALLMODE=a '
        rf'/qn REBOOT=ReallySuppress /L*v "{ORDNER_W}\msiexec.log"')
-check("Upgrade-Zeile ist exakt die feste Zeile",
-      ag.msiexec_befehl("upgrade", "0.52.0") == UP, ag.msiexec_befehl("upgrade", "0.52.0"))
-check("Reparatur-Zeile ist exakt die feste Zeile",
-      ag.msiexec_befehl("reparatur", "0.52.0") == REP)
+# Wie auf einem Windows-Host: _sys32 findet msiexec im Systemverzeichnis.
+_sys32_echt = ag._sys32
+ag._sys32 = lambda name: "C:\\Windows\\System32\\" + name
+try:
+    check("Upgrade-Zeile ist exakt die feste Zeile",
+          ag.msiexec_befehl("upgrade", "0.52.0") == UP, ag.msiexec_befehl("upgrade", "0.52.0"))
+    check("Reparatur-Zeile ist exakt die feste Zeile",
+          ag.msiexec_befehl("reparatur", "0.52.0") == REP)
+finally:
+    ag._sys32 = _sys32_echt
 for z in (UP, REP):
     check("Zeile unter 261 Zeichen, ohne /f und ohne CO37SERVER",
           len(z) < 261 and " /f" not in z and "CO37SERVER" not in z, len(z))
@@ -1625,6 +1631,8 @@ def ps_ersatz(modul, daten):
 
     def powershell(script, timeout=3600):
         aufrufe.append(script)
+        if "Register-ScheduledTask" in script:
+            return 0, "CO37-AUFGABE-OK"
         return 0, "Vorspann\n" + _json.dumps(daten)
 
     modul.powershell = powershell
@@ -1655,9 +1663,23 @@ class _Lauf:
         return 0, "ERFOLGREICH"
 
 
+def ps_mit_aufgabe(modul, acl, antwort="CO37-AUFGABE-OK", code=0):
+    """Rechteabfrage wie ps_ersatz, Anlegen der Aufgabe mit eigener Antwort."""
+    aufrufe = []
+
+    def powershell(script, timeout=3600):
+        aufrufe.append(script)
+        if "Register-ScheduledTask" in script:
+            return code, antwort
+        return 0, "Vorspann\n" + _json.dumps(acl)
+
+    modul.powershell = powershell
+    return aufrufe
+
+
 lauf = _Lauf()
 ag.run = lauf
-ps_ersatz(ag, M2_ACL)
+ps_skripte = ps_mit_aufgabe(ag, M2_ACL)
 ERK_STAND = ag.lies_erklaerung_agent(erk_ag)
 ag.installation_starten(4711, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
 msi_datei = ziel_ag / "co37-agent-0.52.0.msi"
@@ -1668,23 +1690,56 @@ check("Markierung nennt Auftrag und erwarteten Stand",
       marke.get("job_id") == 4711 and marke.get("version") == "0.52.0"
       and marke.get("python") == "3.14.10"
       and marke.get("pakete") == {"certifi": "2026.10.23"}, marke)
-anlegen_cmd = next((c for c in lauf.liste if "/Create" in c), [])
-check("schtasks /Create mit der festen Zeile",
-      anlegen_cmd and anlegen_cmd[anlegen_cmd.index("/TR") + 1] == UP
-      and anlegen_cmd[anlegen_cmd.index("/TN") + 1] == "CO37Installation"
-      and anlegen_cmd[anlegen_cmd.index("/RU") + 1] == "SYSTEM"
-      and "/SD" not in anlegen_cmd, anlegen_cmd)
-check("danach schtasks /Run",
-      any("/Run" in c for c in lauf.liste[lauf.liste.index(anlegen_cmd) + 1:]))
+# N1 (2026-12-02): angelegt per Register-ScheduledTask statt schtasks -
+# schtasks setzt "nur bei Netzbetrieb starten" und "bei Akku beenden"
+# (auf dem Testhost gemessen), ein Laptop auf Akku installierte nie.
+anlegen = next((sk for sk in ps_skripte if "Register-ScheduledTask" in sk), "")
+check("Aufgabe per Register-ScheduledTask, nicht mehr per schtasks /Create",
+      bool(anlegen) and not any("/Create" in c for c in lauf.liste), anlegen[:200])
+check("... startet auch auf Akku und laeuft dort weiter",
+      "-AllowStartIfOnBatteries" in anlegen and "-DontStopIfGoingOnBatteries" in anlegen,
+      anlegen)
+check("... als SYSTEM mit hoechsten Rechten, im Wurzelordner",
+      "'S-1-5-18'" in anlegen and "-RunLevel Highest" in anlegen
+      and "-TaskName 'CO37Installation'" in anlegen and "-TaskPath '\\'" in anlegen,
+      anlegen)
+check("... Programm und Argumente sind die feste Zeile",
+      ag.powershell_text(ag.msiexec_programm()) in anlegen
+      and ag.powershell_text(ag.msiexec_argumente("upgrade", "0.52.0")) in anlegen,
+      anlegen)
+check("... und wird gleich gestartet", "Start-ScheduledTask" in anlegen)
 erk_andere = installpaket.schreibe_erklaerung(
     "co37-agent-0.52.0.msi", "0.52.0", "ef" * 32, "3.14.10", {"idna": "1.0"})
 lauf2 = _Lauf()
 ag.run = lauf2
+ps_skripte2 = ps_mit_aufgabe(ag, M2_ACL)
 ag.installation_starten(9999, "upgrade", MSI_AG, ag.lies_erklaerung_agent(erk_andere),
                         ziel_ag)
 check("Befehlszeile haengt nicht an Auftrag oder Erklaerung",
-      next(c for c in lauf2.liste if "/Create" in c)[-1] == anlegen_cmd[-1]
-      or next(c for c in lauf2.liste if "/Create" in c) == anlegen_cmd)
+      next(sk for sk in ps_skripte2 if "Register-ScheduledTask" in sk) == anlegen)
+
+ps_mit_aufgabe(ag, M2_ACL, antwort="Zugriff verweigert", code=1)
+grund = abgelehnt(ag.installation_starten, 4712, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
+check("Anlegen scheitert: abgelehnt mit Grund, Markierung weg",
+      "Aufgabe" in grund and not (ziel_ag / "auftrag.json").exists(), grund)
+
+# Hochkommata im Pfad: verdoppelt, nicht roh ins Skript
+check("powershell_text verdoppelt Hochkommata",
+      ag.powershell_text("C:\\a'b") == "'C:\\a''b'", ag.powershell_text("C:\\a'b"))
+
+# N5: keine festen Pfade auf C:
+_pf_alt = os.environ.get("ProgramFiles")
+os.environ["ProgramFiles"] = r"D:\Programme"
+try:
+    check("Installationsordner aus %ProgramFiles%",
+          str(ag.install_ordner()) == r"D:\Programme\CO37\installation",
+          ag.install_ordner())
+finally:
+    if _pf_alt is None:
+        os.environ.pop("ProgramFiles", None)
+    else:
+        os.environ["ProgramFiles"] = _pf_alt
+check("msiexec ueber das Systemverzeichnis", ag.msiexec_programm() == ag._sys32("msiexec.exe"))
 
 ziel_boese = TMP / "installation-boese"
 ziel_boese.mkdir()

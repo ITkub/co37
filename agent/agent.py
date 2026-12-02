@@ -15,6 +15,7 @@ Datei ist jede Fehlermeldung unsichtbar.
 import functools
 import hashlib
 import json
+import ntpath
 import os
 import platform
 import re
@@ -3329,13 +3330,28 @@ def install_art(erklaerung: dict, installiert: Optional[str],
 # und Start austauschen. Gemessen am 2026-11-28 (M2): ein von SYSTEM
 # angelegter Ordner hier gehoert den Administratoren, schreiben duerfen
 # nur TrustedInstaller, SYSTEM und Administratoren.
-INSTALL_ORDNER = r"C:\Program Files\CO37\installation"
+def install_ordner() -> str:
+    """
+    Der Ablageordner, abgeleitet aus %ProgramFiles% - nicht fest auf C:.
+    Liegt das System anders, scheiterte sonst schon das Anlegen (N5,
+    Durchsicht 2026-12-02). Als Windows-Pfad gebaut, auch beim Testen
+    unter Linux.
+    """
+    return ntpath.join(os.environ.get("ProgramFiles") or r"C:\Program Files",
+                       "CO37", "installation")
+
+
+# Fuer Aufrufer, die einen festen Namen erwarten; massgeblich ist
+# install_ordner().
+INSTALL_ORDNER = install_ordner()
 AUFGABE_INSTALL = "CO37Installation"
 # Laeuft die Aufgabe laenger, haengt msiexec: sie wird beendet, der Auftrag
 # scheitert. Gemessen dauert eine Reparatur unter einer Minute; die Frist
 # liegt unter JOB_MAX_RUNTIME (30 min) des Servers.
 INSTALL_FRIST = 20 * 60
-_MSIEXEC = r"C:\Windows\System32\msiexec.exe"
+def msiexec_programm() -> str:
+    """msiexec aus dem Systemverzeichnis, wie die uebrigen Werkzeuge (N5)."""
+    return _sys32("msiexec.exe")
 _SID_DARF_SCHREIBEN = {
     "S-1-5-18",                                                        # SYSTEM
     "S-1-5-32-544",                                                    # Administratoren
@@ -3358,16 +3374,27 @@ def msiexec_befehl(art: str, version: str) -> str:
     msiexec keine Eigenschaften, REBOOT=ReallySuppress kommt nicht an, und
     der Host startet neu - am 2026-11-28 auf dem Testhost passiert.
     """
+    return f'"{msiexec_programm()}" {msiexec_argumente(art, version)}'
+
+
+def msiexec_argumente(art: str, version: str) -> str:
+    """Die Argumente zu msiexec_befehl(), fuer die Aktion der Aufgabe."""
     if not _IW_VERSION.fullmatch(version or ""):
         raise ValueError("Version hat nicht die Form x.y.z")
-    paket = rf'"{INSTALL_ORDNER}\co37-agent-{version}.msi"'
-    protokoll = rf'/L*v "{INSTALL_ORDNER}\msiexec.log"'
+    ordner = install_ordner()
+    paket = f'"{ntpath.join(ordner, f"co37-agent-{version}.msi")}"'
+    protokoll = f'/L*v "{ntpath.join(ordner, "msiexec.log")}"'
     if art == "upgrade":
-        return f'"{_MSIEXEC}" /i {paket} /qn REBOOT=ReallySuppress {protokoll}'
+        return f'/i {paket} /qn REBOOT=ReallySuppress {protokoll}'
     if art == "reparatur":
-        return (f'"{_MSIEXEC}" /i {paket} REINSTALL=ALL REINSTALLMODE=a '
+        return (f'/i {paket} REINSTALL=ALL REINSTALLMODE=a '
                 f'/qn REBOOT=ReallySuppress {protokoll}')
     raise ValueError(f"Unbekannte Art: {art}")
+
+
+def powershell_text(wert: str) -> str:
+    """Ein Wert als PowerShell-Zeichenkette in Hochkommata, ' verdoppelt."""
+    return "'" + str(wert).replace("'", "''") + "'"
 
 
 def acl_auswerten(daten) -> tuple[bool, str]:
@@ -3439,8 +3466,8 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
     Wirft ValueError, ohne etwas zurueckzulassen, wenn ein Schritt scheitert.
     """
     version = erklaerung["version"]
-    befehl = msiexec_befehl(art, version)
-    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    argumente = msiexec_argumente(art, version)
+    ziel = Path(ziel) if ziel else Path(install_ordner())
     if not ziel.is_symlink():
         ziel.mkdir(exist_ok=True)
     ok, grund = ziel_sicher(ziel)
@@ -3456,17 +3483,29 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
         "python": erklaerung["python"], "pakete": erklaerung["pakete"],
         "angelegt": time.time(), "boot": boot_time()}).encode("utf-8"))
     (ziel / "msiexec.log").unlink(missing_ok=True)
-    schtasks = _sys32("schtasks.exe")
-    code, out = run([schtasks, "/Create", "/TN", AUFGABE_INSTALL, "/SC", "ONCE",
-                     "/ST", "00:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
-                     "/TR", befehl], timeout=60)
-    if code != 0:
+    # Register-ScheduledTask statt schtasks (N1, Durchsicht 2026-12-02):
+    # schtasks setzt "nur bei Netzbetrieb starten" und "bei Akku beenden",
+    # ohne Schalter dagegen - auf dem Testhost gemessen. Ein Laptop auf
+    # Akku haette nie installiert, und ein gezogener Stecker haette msiexec
+    # mittendrin beendet. Alles im Skript ist fest oder ueber
+    # powershell_text() gequotet; Programm und Argumente haengen nur an
+    # der gepruefen Version.
+    skript = (
+        f"$a = New-ScheduledTaskAction -Execute {powershell_text(msiexec_programm())} "
+        f"-Argument {powershell_text(argumente)}\n"
+        "$p = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount "
+        "-RunLevel Highest\n"
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries "
+        "-DontStopIfGoingOnBatteries\n"
+        f"Register-ScheduledTask -TaskName '{AUFGABE_INSTALL}' -TaskPath '\\' "
+        "-Action $a -Principal $p -Settings $s -Force -ErrorAction Stop | Out-Null\n"
+        f"Start-ScheduledTask -TaskName '{AUFGABE_INSTALL}' -TaskPath '\\' "
+        "-ErrorAction Stop\n"
+        "'CO37-AUFGABE-OK'\n")
+    code, out = powershell(skript, timeout=60)
+    if code != 0 or "CO37-AUFGABE-OK" not in out:
         _install_aufraeumen(ziel)
-        raise ValueError(f"Aufgabe nicht angelegt: {out.strip()[-200:]}")
-    code, out = run([schtasks, "/Run", "/TN", AUFGABE_INSTALL], timeout=60)
-    if code != 0:
-        _install_aufraeumen(ziel)
-        raise ValueError(f"Aufgabe nicht gestartet: {out.strip()[-200:]}")
+        raise ValueError(f"Aufgabe nicht angelegt oder gestartet: {out.strip()[-200:]}")
 
 
 def _install_aufraeumen(ziel: Path, aufgabe: bool = True):
@@ -3540,7 +3579,7 @@ def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
     INSTALL_FRIST wird sie beendet und der Auftrag scheitert. Ist der
     Zustand nicht lesbar, geschieht nichts.
     """
-    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    ziel = Path(ziel) if ziel else Path(install_ordner())
     marke = ziel / "auftrag.json"
     if marke.is_symlink() or not marke.is_file():
         return None
@@ -3617,7 +3656,7 @@ def install_neustart_grund(ziel: Optional[Path] = None) -> Optional[str]:
     Die Marke traegt den Systemstart, bei dem sie entstand; nach einem
     Neustart wird sie entfernt. Unbekannte Startzeit (0.0) laesst sie stehen.
     """
-    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    ziel = Path(ziel) if ziel else Path(install_ordner())
     marke = ziel / "neustart-ausstehend.json"
     if marke.is_symlink() or not marke.is_file():
         return None
