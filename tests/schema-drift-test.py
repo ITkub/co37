@@ -997,4 +997,5 @@ for _bez, _m in (("frische Datenbank", frische_db("pruef-frisch.db")),
     check(f"{_bez}: INSERT ohne die Spalte gelingt und ergibt 0", _ok, _wert)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

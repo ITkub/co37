@@ -118,4 +118,5 @@ except Exception as exc:  # noqa: BLE001
 
 shutil.rmtree(tmp, ignore_errors=True)
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

@@ -143,4 +143,5 @@ check("und zieht main dabei nicht mit herein",
       roh.stdout.strip() == "False", roh.stdout.strip() or "(keine Ausgabe)")
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

@@ -273,4 +273,5 @@ befunde = relgh.pruefe(r, VERSION)
 check("eine Signatur zu einem anderen Paket faellt auf", befunde != [], befunde)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

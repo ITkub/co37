@@ -260,4 +260,5 @@ check("keine Fremdverweise, alles eingebettet",
       "http" not in bildtext.replace("http://www.w3.org/2000/svg", ""))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

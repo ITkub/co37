@@ -159,4 +159,5 @@ with Session(main.engine) as s:
     check("Nachlauf des Bereichs abgelaufen -> nichts faellig", not due, why)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

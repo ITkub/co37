@@ -887,4 +887,5 @@ if _do:
 print()
 print(f"{'FEHLER: ' + str(fails) if fails else 'alle Pruefungen bestanden'}")
 shutil.rmtree(TMP, ignore_errors=True)
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

@@ -204,4 +204,5 @@ with tempfile.TemporaryDirectory(prefix="co37-archiv-") as tmp:
     check("behalten=0 wird abgelehnt", abgelehnt)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

@@ -171,4 +171,5 @@ call("/api/v1/proxy-settings",
 # tests/proxy-fallback-test.py.
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

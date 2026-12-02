@@ -285,4 +285,5 @@ check("die Pakete liegen nicht unter data/",
       "$BASE/data/packages" not in inhalt)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

@@ -503,6 +503,16 @@ auswerten() {
   n=$(printf '%s\n' "$ausgabe" | grep -cE '^(ok|FEHLER)')
   gesamt=$((gesamt + n))
 
+  # Jede Reihe schreibt als letzte Zeile "Reihe vollstaendig". Fehlt sie,
+  # hat die Reihe ihr Ende nicht erreicht - ein ungefangenes sys.exit(0)
+  # mittendrin ergab sonst Exitcode 0 und ein gruenes Haekchen fuer alles,
+  # was danach nicht mehr lief. Das \r fuer Windows-Pythons unter Git Bash.
+  if [ "$code" -eq 0 ] && ! printf '%s\n' "$ausgabe" | grep -qE '^Reihe vollstaendig'$'\r''?$'; then
+    code=1
+    ausgabe="$ausgabe
+FEHLER Reihe endet ohne die Zeile \"Reihe vollstaendig\" - vorzeitig beendet?"
+  fi
+
   if [ -n "$ms" ] && [ "$ms" -gt 0 ]; then
     zeit_gesamt=$((zeit_gesamt + ms))
     dauer=$(printf '%d.%01ds' $((ms / 1000)) $(((ms % 1000) / 100)))

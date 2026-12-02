@@ -275,4 +275,5 @@ for u in users if isinstance(users, list) else []:
         call(f"/api/v1/users/{u['id']}", method="DELETE", hdr=ADM)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

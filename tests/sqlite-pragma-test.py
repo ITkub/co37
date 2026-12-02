@@ -180,4 +180,5 @@ check("migrate.py --pruefen hat die Datenbank wirklich gelesen",
       lauf.returncode in (0, 1), f"Rueckgabe {lauf.returncode}")
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

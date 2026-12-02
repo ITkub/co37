@@ -178,4 +178,5 @@ check("und raeumt eine alte Datei weg",
       'rm -f "$BASE/data/admin.token"' in setup)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

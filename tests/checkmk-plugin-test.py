@@ -139,4 +139,5 @@ check("Zeilenzahl je Host gleich (Piggyback-Block)",
       == ohne.split("<<<local>>>")[1].count("\n"))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

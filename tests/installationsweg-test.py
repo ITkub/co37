@@ -2177,4 +2177,5 @@ check("reboot_reasons() nimmt install_neustart_grund() auf",
 print()
 print("Alle Pruefungen bestanden." if not fails
       else f"{fails} Pruefung(en) fehlgeschlagen.")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

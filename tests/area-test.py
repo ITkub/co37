@@ -332,4 +332,5 @@ check("trotz zweier gleichzeitig faelliger Zeitplaene nur EIN Auftrag",
       len(j5) == 1, j5)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

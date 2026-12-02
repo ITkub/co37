@@ -131,4 +131,5 @@ check("Wahl laesst sich wieder aendern", res.get("language") == "en",
       res.get("language"))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

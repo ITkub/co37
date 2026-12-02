@@ -753,4 +753,5 @@ check("und der Testbereich ebenfalls nicht",
            if a.get("name") == "Eingabegrenzen"])
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

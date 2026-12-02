@@ -179,4 +179,5 @@ except license.LizenzFehler as e:
 license.PUB_DATEI = PUB
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

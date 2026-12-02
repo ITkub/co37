@@ -281,4 +281,5 @@ check("Fehlmeldung eines Scans nach dem Pruefergebnis: Markierung gesetzt",
       host_lesen(h8).pruefung_fehlgeschlagen is True)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

@@ -292,4 +292,5 @@ check("nach dem Start gilt die Bereinigung als gerade gelaufen",
 
 print()
 print("Alles gruen." if not fails else f"{fails} Fehler.")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

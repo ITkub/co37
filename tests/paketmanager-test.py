@@ -1333,4 +1333,5 @@ for _txt, _par, _ok in (("Parameter falsch", {"kernel_aufraeumen": False}, True)
 
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

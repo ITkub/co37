@@ -196,4 +196,5 @@ check("und sie ist groesser als die Stillegrenze",
       (main.JOB_MAX_RUNTIME[JobType.patch], STILLE))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

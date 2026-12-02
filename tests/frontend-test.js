@@ -2615,5 +2615,6 @@ global.setTimeout = origSetTimeout;
   }
 
   console.log(`\nFehler: ${fails}`);
+  console.log("Reihe vollstaendig");
   process.exit(fails ? 1 : 0);
 })();

@@ -132,4 +132,5 @@ check("die Datenbank bleibt ohne cmk_*-Zeilen zurueck", vorhandene_cmk_zeilen() 
 
 print()
 print("Alles gruen." if not fails else f"{fails} Fehler.")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

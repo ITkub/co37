@@ -310,4 +310,5 @@ check("solange der Scan offen ist, kommt kein zweiter dazu",
       len(scan_auftraege(e_id)) == 1, scan_auftraege(e_id))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

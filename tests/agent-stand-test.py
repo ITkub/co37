@@ -2073,4 +2073,5 @@ check("die Heartbeat-Antwort traegt ihn",
       (WURZEL / "backend" / "main.py").read_text(encoding="utf-8")))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)
