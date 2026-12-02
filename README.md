@@ -386,6 +386,11 @@ Leeres Feld bedeutet jederzeit.
 Scheitert Schritt 4, **unterbleibt der Neustart**. Der Host bleibt als
 neustartbedürftig markiert und sichtbar.
 
+Ausnahme für den Patch-Lauf aus dem Zeitplan (Host oder Bereich): Ist kein
+Checkmk angebunden oder der Host bzw. Bereich mit keinem Checkmk-Host
+verknüpft, wird **ohne Downtime** neu gestartet, das Auftragsprotokoll nennt
+den Grund. Ist eine Verknüpfung da, gilt das oben Gesagte.
+
 Der **Neustart-Knopf** in der Übersicht nutzt dieselbe Kette, umgeht aber
 Richtlinie und Wartungsfenster — nicht die Downtime. Ist kein Checkmk-Host
 verknüpft, kommt eine ausdrückliche Warnung, dass das Monitoring Alarm schlagen
@@ -409,6 +414,15 @@ Montagmorgen im Betrieb patchen. Vorgabe sind vier Stunden.
 
 Ein Termin läuft nur einmal: `last_patch_run` wird gesetzt und gegen den Termin
 verglichen. Solange noch ein Patch-Auftrag offen ist, wird kein zweiter angelegt.
+
+Ohne Checkmk-Anbindung oder ohne Verknüpfung startet der Host nach dem Patch
+ohne Downtime neu (siehe *Wie der Neustart abläuft*).
+
+**Ohne Checkmk** blendet die Oberfläche alles aus, was nur mit Checkmk Sinn
+hat: Reiter *Checkmk* und *Downtime* im Host-Dialog, den Downtime-Haken beim
+Neustart, die Checkmk-Spalte der Hostliste und die Verknüpfung im Bereich.
+Getrennt wird Checkmk, indem man unter *Einstellungen → Checkmk* die URL leert
+und speichert; die Verknüpfungen an Hosts und Bereichen bleiben dabei erhalten.
 
 ---
 

@@ -1,0 +1,167 @@
+"""
+CO-37 - automatischer Neustart nach einem geplanten Patch ohne Checkmk-Ziel.
+
+Bis Release B lehnte agent_pre_reboot() den Neustart eines Patch-Auftrags
+aus dem Zeitplan ab, sobald keine Downtime gesetzt werden konnte. Wer
+CO-37 ohne Checkmk betreibt, bekam nach einem geplanten Patch also nie
+einen Neustart - und Hosts einer Testumgebung stehen oft gar nicht in
+Checkmk.
+
+Jetzt gilt fuer Auftraege mit params.scheduled (Host- und Bereichszeitplan):
+- kein Checkmk angebunden -> Neustart ohne Downtime
+- Checkmk angebunden, aber kein Ziel verknuepft -> Neustart ohne Downtime
+- Ziel verknuepft -> wie bisher: scheitert die Downtime, kein Neustart
+
+Neustarts von Hand bleiben, wie sie sind.
+
+Braucht kein Backend und kein Netz.
+
+    python3 tests/neustart-ohne-checkmk-test.py
+"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+WURZEL = Path(__file__).resolve().parent.parent
+TMP = Path(tempfile.mkdtemp())
+os.environ["CO37_DB"] = f"sqlite:///{TMP}/neustart.db"
+os.environ["CO37_DATA"] = str(TMP)
+os.environ["CO37_SECRET_KEY"] = "test"
+
+sys.path.insert(0, str(WURZEL / "backend"))
+import main  # noqa: E402
+import models  # noqa: E402
+from crypto import encrypt  # noqa: E402
+from starlette.testclient import TestClient  # noqa: E402
+
+fails = 0
+
+
+def check(label, ok, extra=""):
+    global fails
+    if not ok:
+        fails += 1
+    print(f"{'ok    ' if ok else 'FEHLER'} {label}{'  -> ' + str(extra) if extra else ''}")
+
+
+def checkmk_anbinden(an: bool):
+    with main.Session(main.engine) as s:
+        for key, wert in (("cmk_url", "https://cmk.example"), ("cmk_site", "s"),
+                          ("cmk_user", "u"), ("cmk_secret", encrypt("geheim"))):
+            row = s.get(models.Setting, key)
+            if an:
+                if row:
+                    row.value = wert
+                else:
+                    row = models.Setting(key=key, value=wert)
+                s.add(row)
+            elif row:
+                s.delete(row)
+        s.commit()
+
+
+def host_setzen(host_id, **felder):
+    with main.Session(main.engine) as s:
+        h = s.get(models.Host, host_id)
+        for k, v in felder.items():
+            setattr(h, k, v)
+        s.add(h)
+        s.commit()
+
+
+def auftrag(host_id, params):
+    with main.Session(main.engine) as s:
+        j = models.Job(host_id=host_id, job_type=models.JobType.patch, params=params)
+        s.add(j)
+        s.commit()
+        return j.id
+
+
+def protokoll(job_id):
+    with main.Session(main.engine) as s:
+        return s.get(models.Job, job_id).log or ""
+
+
+GEPLANT = {"scheduled": True, "reboot_if_needed": True, "downtime_minutes": 30}
+
+with TestClient(main.app) as klient:
+    anmeldung = klient.post("/api/v1/agent/enroll", json={
+        "hostname": "TEST-NEUSTART01", "os_type": "linux",
+        "os_version": "Debian 13", "agent_version": "0.53.0"})
+    token = (anmeldung.json() or {}).get("agent_token", "")
+    check("Testhost angemeldet", bool(token), anmeldung.status_code)
+    with main.Session(main.engine) as s:
+        hid = s.exec(main.select(models.Host).where(
+            models.Host.hostname == "TEST-NEUSTART01")).first().id
+    # Freigegeben, Wartungsfenster leer (jederzeit), Richtlinie erlaubt
+    host_setzen(hid, approval_state=models.ApprovalState.approved,
+                maintenance_window=None, auto_reboot=True,
+                checkmk_hosts=[], checkmk_downtime_all=False)
+
+    def freigabe(params):
+        jid = auftrag(hid, dict(params))
+        r = klient.post(f"/api/v1/agent/pre-reboot?job_id={jid}",
+                        headers={"X-Agent-Token": token})
+        return r.status_code, (r.json() if r.status_code == 200 else r.text), jid
+
+    print("--- Geplanter Patch ohne Checkmk ---")
+    checkmk_anbinden(False)
+    code, res, jid = freigabe(GEPLANT)
+    check("ohne Checkmk: freigegeben ohne Downtime",
+          code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
+          (code, res))
+    check("Protokoll nennt den Grund", "kein Checkmk angebunden" in protokoll(jid),
+          protokoll(jid))
+
+    host_setzen(hid, checkmk_hosts=["rest-von-frueher"])
+    code, res, jid = freigabe(GEPLANT)
+    check("ohne Checkmk, aber alte Verknuepfung am Host: freigegeben",
+          code == 200 and res.get("approved") is True, (code, res))
+    host_setzen(hid, checkmk_hosts=[])
+
+    print("--- Geplanter Patch mit Checkmk, Host nicht verknuepft ---")
+    checkmk_anbinden(True)
+    code, res, jid = freigabe(GEPLANT)
+    check("mit Checkmk, ohne Verknuepfung: freigegeben ohne Downtime",
+          code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
+          (code, res))
+    check("Protokoll nennt die fehlende Verknuepfung",
+          "keine Checkmk-Verknuepfung" in protokoll(jid), protokoll(jid))
+
+    print("--- Bereichszeitplan, Bereich nicht verknuepft ---")
+    with main.Session(main.engine) as s:
+        bereich = models.Area(name="Testumgebung", checkmk_hosts=[],
+                              checkmk_downtime_all=False)
+        s.add(bereich)
+        s.commit()
+        aid = bereich.id
+    host_setzen(hid, area_id=aid, checkmk_hosts=["eigener"])
+    code, res, jid = freigabe({**GEPLANT, "source_area_id": aid})
+    check("Bereich ohne Verknuepfung: freigegeben ohne Downtime",
+          code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
+          (code, res))
+    host_setzen(hid, area_id=None, checkmk_hosts=[])
+
+    print("--- Gegenproben: unveraendert ---")
+    code, res, jid = freigabe({"manual": True, "downtime_minutes": 30})
+    check("Handauftrag ohne Verknuepfung wird weiter abgelehnt",
+          code == 200 and res.get("approved") is False, (code, res))
+
+    host_setzen(hid, checkmk_hosts=["web-01"])
+    original = main.downtime_targets
+
+    async def scheitert(*a, **kw):
+        raise main.CheckmkError("nicht erreichbar")
+
+    main.downtime_targets = scheitert
+    try:
+        code, res, jid = freigabe(GEPLANT)
+    finally:
+        main.downtime_targets = original
+    check("geplanter Patch MIT Verknuepfung, Checkmk scheitert: kein Neustart",
+          code == 200 and res.get("approved") is False, (code, res))
+
+print()
+print("Alles gruen." if not fails else f"{fails} Fehler.")
+sys.exit(1 if fails else 0)

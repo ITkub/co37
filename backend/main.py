@@ -3750,6 +3750,25 @@ async def agent_pre_reboot(
                 "reason": "Downtime wurde bewusst uebersprungen"}
 
     minutes = int(job.params.get("downtime_minutes", host.downtime_minutes))
+    cmk = get_checkmk(session)
+
+    # Patch-Lauf aus dem Zeitplan (Host oder Bereich): gibt es kein
+    # Checkmk oder kein Ziel fuer die Downtime, wird ohne Downtime neu
+    # gestartet. Sonst startete ein Host ohne Checkmk nach einem
+    # geplanten Patch nie neu - und Hosts einer Testumgebung stehen oft
+    # gar nicht in Checkmk. 'scheduled' setzt nur das Backend
+    # (ERLAUBTE_PARAMS), ein Aufrufer kommt hier nicht hinein.
+    # Ist ein Ziel verknuepft, gilt weiter: scheitert die Downtime,
+    # unterbleibt der Neustart.
+    if job.params.get("scheduled") and (cmk is None
+                                        or not has_downtime_target(dt_source)):
+        grund = ("kein Checkmk angebunden" if cmk is None
+                 else "keine Checkmk-Verknuepfung")
+        job.log = (job.log or "") + f"\nNeustart ohne Downtime ({grund})"
+        session.add(job)
+        session.commit()
+        return {"approved": True, "downtime_set": False,
+                "reason": f"Geplanter Patch: {grund}"}
 
     if not has_downtime_target(dt_source):
         if not job.params.get("allow_without_downtime", False):
@@ -3760,7 +3779,6 @@ async def agent_pre_reboot(
         return {"approved": True, "downtime_set": False,
                 "reason": "Keine Checkmk-Verknuepfung"}
 
-    cmk = get_checkmk(session)
     if not cmk:
         if not job.params.get("allow_without_downtime", False):
             return deny("Checkmk nicht konfiguriert - Neustart unterbunden")

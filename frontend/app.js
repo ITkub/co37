@@ -1750,15 +1750,20 @@ function editHost(id){
     ? fmtTime(h.next_patch_run) : "—";
   document.getElementById("upLast").textContent = h.last_patch_run
     ? fmtTime(h.last_patch_run) : t("plan.never");
-  document.getElementById("upRebootHint").innerHTML = (linked
-    ? t("plan.reboot_downtime_hint", { minuten: h.downtime_minutes })
-    : `<span style="color:var(--led-pending)">${t("plan.reboot_no_link_hint")}</span>`)
-    // Das Wartungsfenster aus dem Reiter Allgemein greift auch hier. Ohne
-    // diesen Hinweis wundert man sich, warum der Neustart trotz Haken
-    // ausbleibt.
-    + (h.maintenance_window
-      ? t("plan.reboot_window_hint", { fenster: esc(h.maintenance_window) })
-      : "");
+  // Ohne Checkmk kein Checkmk-Hinweis: der geplante Patch startet dann
+  // einfach ohne Downtime neu.
+  const dtHinweis = !cmkAngebunden() ? ""
+    : linked
+      ? t("plan.reboot_downtime_hint", { minuten: h.downtime_minutes })
+      : `<span style="color:var(--led-pending)">${t("plan.reboot_no_link_hint")}</span>`;
+  // Das Wartungsfenster aus dem Reiter Allgemein greift auch hier. Ohne
+  // diesen Hinweis wundert man sich, warum der Neustart trotz Haken
+  // ausbleibt. Steht davor nichts, entfaellt sein Zeilenumbruch.
+  const fensterHinweis = h.maintenance_window
+    ? t("plan.reboot_window_hint", { fenster: esc(h.maintenance_window) })
+    : "";
+  document.getElementById("upRebootHint").innerHTML = dtHinweis
+    + (dtHinweis ? fensterHinweis : fensterHinweis.replace(/^<br>/, ""));
   renderDays();
 
   renderPicker();

@@ -2532,7 +2532,27 @@ global.setTimeout = origSetTimeout;
         a = await plane(verknuepft, true);
         check("Zeitplan, verknuepft: Zeile sichtbar, Auftrag mit Downtime",
               el("plDtRow").style.display !== "none" && a.set_downtime === true, JSON.stringify(a));
+        // Hinweis im Reiter "Update planen": geplanter Patch startet ohne
+        // Checkmk-Ziel ohne Downtime neu (Task 3).
+        api.setHosts([verknuepft, frei]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: false });
+        api.editHost(frei.id);
+        check("Update planen ohne Checkmk: kein Checkmk-Hinweis",
+              el("upRebootHint").innerHTML.indexOf("Checkmk") < 0, el("upRebootHint").innerHTML);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+        api.editHost(frei.id);
+        check("Update planen, Host nicht verknuepft: Hinweis auf Neustart ohne Downtime",
+              el("upRebootHint").innerHTML.indexOf(api.t("plan.reboot_no_link_hint")) >= 0,
+              el("upRebootHint").innerHTML);
       } else check("editHost ist exportiert", false);
+
+      for (const sprache of ["de", "en"]) {
+        api.setzeSprache(sprache);
+        const text = api.t("plan.reboot_no_link_hint");
+        check(`plan.reboot_no_link_hint (${sprache}) sagt nicht mehr, dass der Neustart unterbleibt`,
+              !/unterbleibt|does not happen/.test(text), text);
+      }
+      api.setzeSprache("de");
 
       // Sammel-Neustart eines Bereichs
       api.setAreas([{ id: 7, name: "B7", downtime_minutes: 30, checkmk_hosts: ["x"] }]);
