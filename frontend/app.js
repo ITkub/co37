@@ -699,6 +699,11 @@ const LED = {ok:"ok", pending:"pending", reboot:"reboot", offline:"", run:"run"}
 /* ---------- Übersicht ---------- */
 function render(){
   renderRackHead();
+  // "Pakete installieren" nur, wenn es etwas zu installieren gibt - nach
+  // derselben Regel wie der Knopf an der Hostzeile. Sonst stand er immer
+  // da und meldete beim Klick nur "kein Host braucht ein Paket".
+  document.getElementById("btnInstallAll").style.display =
+    (ME && ME.is_admin && HOSTS.some(brauchtPaket)) ? "" : "none";
   const q = document.getElementById("filter").value.toLowerCase();
   const fs = document.getElementById("fState").value;
 

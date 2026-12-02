@@ -2245,6 +2245,21 @@ global.setTimeout = origSetTimeout;
     check("installAll ohne passende Hosts: Meldung, keine Anfrage",
           anfragen === 0 && gemeldet.length === 1 && gemeldet[0].fehler
           && !String(gemeldet[0].text).startsWith("msg."), { anfragen, gemeldet });
+    // Der Sammelknopf in der Kopfleiste erscheint nur, wenn ihn jemand
+    // braucht: Admin und mindestens ein Host mit brauchtPaket().
+    const meAlt = api.getMe();
+    const sammel = () => el("btnInstallAll").style.display;
+    api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+    api.setHosts([win({ bundled_state: "gleich" }), win({ id: 901, os_type: "linux" })]);
+    api.render();
+    check("Sammelknopf verborgen, wenn kein Host ein Paket braucht", sammel() === "none", sammel());
+    api.setHosts([win({ bundled_state: "gleich" }), win({ id: 902, laufzeit_state: "unvollstaendig" })]);
+    api.render();
+    check("Sammelknopf sichtbar, sobald ein Host ein Paket braucht", sammel() !== "none", sammel());
+    api.setMe({ username: "u", is_admin: false, checkmk_angebunden: true });
+    api.render();
+    check("Sammelknopf fuer Nicht-Admins verborgen", sammel() === "none", sammel());
+    api.setMe(meAlt);
     api.setHosts([]);
     for (const sprache of ["de", "en"]) {
       api.setzeSprache(sprache);
