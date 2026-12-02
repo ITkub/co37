@@ -261,5 +261,24 @@ melden(ok_scan, tok7, state=JobState.done)
 check("ein erfolgreicher Scan-Bericht setzt sie nicht",
       host_lesen(h7).pruefung_fehlgeschlagen is False)
 
+# Eine verspaetet eintreffende Fehlmeldung eines AELTEREN Scan-Auftrags
+# (der Agent puffert Berichte) darf ein neueres Pruefergebnis nicht
+# ueberschreiben: die Markierung bliebe bis zum naechsten Scan stehen.
+print("--- verspaetete Fehlmeldung eines aelteren Scans ---")
+import time  # noqa: E402
+
+h8, tok8 = wirt_anlegen(updates=2)
+alt_job = scan_auftrag(h8, patch_after=False)
+time.sleep(0.05)
+ergebnis_melden(tok8)
+time.sleep(0.05)
+melden(alt_job, tok8, state=JobState.failed)
+check("Fehlmeldung eines Scans, der vor dem Pruefergebnis lief: keine Markierung",
+      host_lesen(h8).pruefung_fehlgeschlagen is False)
+neu_job = scan_auftrag(h8, patch_after=False)
+melden(neu_job, tok8, state=JobState.failed)
+check("Fehlmeldung eines Scans nach dem Pruefergebnis: Markierung gesetzt",
+      host_lesen(h8).pruefung_fehlgeschlagen is True)
+
 print(f"\nFehler: {fails}")
 raise SystemExit(1 if fails else 0)

@@ -3899,9 +3899,18 @@ async def agent_report(
     # Zurueck setzt nur /agent/scan-result. Eine doppelte Meldung kommt
     # nicht bis hierher (Dublettenpruefung oben), und das Setzen waere
     # ohnehin idempotent.
+    #
+    # Nur wenn der Scan NACH dem letzten Pruefergebnis lief. Der Agent
+    # puffert Berichte; die Fehlmeldung eines aelteren Scans kann nach
+    # einem neueren, erfolgreichen Ergebnis eintreffen und die Markierung
+    # bis zum naechsten Scan stehen lassen. Massgeblich ist der Beginn des
+    # Laufs (started_at, sonst created_at) und nicht der Zeitpunkt dieser
+    # Meldung - der ist bei einem gepufferten Bericht gerade der falsche.
     if job.job_type == JobType.scan and payload.state == JobState.failed:
-        host.pruefung_fehlgeschlagen = True
-        session.add(host)
+        lief_ab = job.started_at or job.created_at
+        if host.last_scan is None or lief_ab is None or lief_ab > host.last_scan:
+            host.pruefung_fehlgeschlagen = True
+            session.add(host)
 
     # Patch-Lauf, der in einen Neustart muendet: Nachschlag vormerken.
     # Erst nach dem Start liegen die kumulativ nachgelegten Updates
