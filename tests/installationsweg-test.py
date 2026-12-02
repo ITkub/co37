@@ -1504,8 +1504,51 @@ check("nach 24 Stunden faellt er heraus, die Staffelung ist fertig",
 with _Session(main.engine) as s:
     _aus = s.exec(main.select(main.AuditEntry).where(
         main.AuditEntry.action == "install.rollout_ausgelassen")).all()
-check("... und das Pruefprotokoll nennt die ausgelassenen Hosts",
-      any(str(q6) in (e.detail or "") for e in _aus), [e.detail for e in _aus])
+with _Session(main.engine) as s:
+    _name_q6 = s.get(main.Host, q6).hostname
+check("... und das Pruefprotokoll nennt die ausgelassenen Hosts beim Namen",
+      any(_name_q6 in (e.detail or "") for e in _aus), [e.detail for e in _aus])
+
+# Review M4: null statt Zeitstempel im gespeicherten Stand
+_uhr["versatz"] = timedelta(0)
+p7, _ = host_neu()
+q7, _ = host_neu(online=False)
+code, _ = sammel([p7, q7])
+with _Session(main.engine) as s:
+    _st = _json.loads(main._setting(s, "install_roll"))
+    _st.update({"zustand": "rest", "rest_seit": None, "begin": None, "pilot_seit": None})
+    main.set_setting(s, "install_roll", _json.dumps(_st))
+    s.commit()
+try:
+    herzschlag(p7, SOLL_STAND)
+    _f = None
+except Exception as exc:  # noqa: BLE001
+    _f = exc
+check("null im gespeicherten Stand: kein Fehler, Frist beginnt neu",
+      _f is None and bool((roll() or {}).get("rest_seit")), (_f, roll()))
+
+# Review M5: ein Pilot, der sich nie wieder meldet, haelt nicht ewig auf
+p8, _ = host_neu(online=False)
+q8, _ = host_neu()
+code, _ = sammel([q8, p8])
+with _Session(main.engine) as s:
+    _st = _json.loads(main._setting(s, "install_roll"))
+    _st["pilot"] = p8
+    main.set_setting(s, "install_roll", _json.dumps(_st))
+    s.commit()
+_uhr["versatz"] = timedelta(hours=23)
+herzschlag(q8)
+check("stummer Pilot nach 23 Stunden: noch Pilotphase",
+      (roll() or {}).get("zustand") == "pilot", roll())
+_uhr["versatz"] = timedelta(hours=25)
+herzschlag(q8)
+check("stummer Pilot nach 24 Stunden: Staffelung endet als gescheitert",
+      (roll() or {}).get("zustand") == "failed", roll())
+with _Session(main.engine) as s:
+    _st = s.exec(main.select(main.AuditEntry).where(
+        main.AuditEntry.action == "install.rollout_pilot_stumm")).all()
+check("... mit Eintrag im Pruefprotokoll", bool(_st))
+_uhr["versatz"] = timedelta(0)
 _uhr["versatz"] = timedelta(0)
 
 # Pilot aus den Einstellungen
@@ -1886,6 +1929,44 @@ ps_mit_aufgabe(ag, M2_ACL, antwort="Zugriff verweigert", code=1)
 grund = abgelehnt(ag.installation_starten, 4712, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
 check("Anlegen scheitert: abgelehnt mit Grund, Markierung weg",
       "Aufgabe" in grund and not (ziel_ag / "auftrag.json").exists(), grund)
+
+# Review I1: ein liegengebliebenes, gesperrtes Altpaket blockiert die
+# naechste Installation nicht
+(ziel_ag / "co37-agent-0.51.9.msi").write_bytes(b"alt")
+_unlink_echt1 = Path.unlink
+
+
+def _alt_gesperrt(self, *a, **k):
+    if self.name == "co37-agent-0.51.9.msi":
+        raise PermissionError(13, "gesperrt")
+    return _unlink_echt1(self, *a, **k)
+
+
+Path.unlink = _alt_gesperrt
+ps_mit_aufgabe(ag, M2_ACL)
+try:
+    _grund = abgelehnt(ag.installation_starten, 4713, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
+finally:
+    Path.unlink = _unlink_echt1
+check("gesperrtes Altpaket: Installation startet trotzdem", not _grund, _grund)
+(ziel_ag / "co37-agent-0.51.9.msi").unlink(missing_ok=True)
+
+# Review M1: auch typografische Hochkommata begrenzen in PowerShell
+for _z in ("\u2018", "\u2019", "\u201a", "\u201b"):
+    _t = ag.powershell_text("a" + _z + "b")
+    check(f"powershell_text verdoppelt U+{ord(_z):04X}", _t == "'a" + _z + _z + "b'", _t)
+
+# Review M2: auf Windows kein nacktes msiexec.exe ueber PATH
+_win_alt, _s32_alt = ag.IS_WINDOWS, ag._sys32
+ag.IS_WINDOWS, ag._sys32 = True, (lambda name: name)
+try:
+    _g = abgelehnt(ag.msiexec_programm)
+finally:
+    ag.IS_WINDOWS, ag._sys32 = _win_alt, _s32_alt
+check("msiexec nicht im Systemverzeichnis: abgelehnt", "msiexec" in _g, _g)
+
+# Review M3: kein zweiter, beim Import eingefrorener Ordnername
+check("INSTALL_ORDNER gibt es nicht mehr", not hasattr(ag, "INSTALL_ORDNER"))
 
 # Hochkommata im Pfad: verdoppelt, nicht roh ins Skript
 check("powershell_text verdoppelt Hochkommata",

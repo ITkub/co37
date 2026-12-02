@@ -3393,10 +3393,6 @@ def install_ordner() -> str:
     return ntpath.join(os.environ.get("ProgramFiles") or r"C:\Program Files",
                        "CO37", "installation")
 
-
-# Fuer Aufrufer, die einen festen Namen erwarten; massgeblich ist
-# install_ordner().
-INSTALL_ORDNER = install_ordner()
 AUFGABE_INSTALL = "CO37Installation"
 # Laeuft die Aufgabe laenger, haengt msiexec: sie wird beendet, der Auftrag
 # scheitert. Gemessen dauert eine Reparatur unter einer Minute; die Frist
@@ -3405,8 +3401,16 @@ INSTALL_FRIST = 20 * 60
 # Neustartmarke nach 3010 bei unlesbarer Startzeit: nach 7 Tagen verfallen.
 NEUSTARTMARKE_FRIST = 7 * 86400
 def msiexec_programm() -> str:
-    """msiexec aus dem Systemverzeichnis, wie die uebrigen Werkzeuge (N5)."""
-    return _sys32("msiexec.exe")
+    """
+    msiexec aus dem Systemverzeichnis, wie die uebrigen Werkzeuge (N5).
+    Findet _sys32 die Datei nicht, liefert es den nackten Namen - die
+    SYSTEM-Aufgabe loeste ihn dann ueber PATH auf. Auf Windows wird das
+    abgelehnt (Review M2).
+    """
+    programm = _sys32("msiexec.exe")
+    if IS_WINDOWS and not ntpath.isabs(programm):
+        raise ValueError("msiexec.exe nicht im Systemverzeichnis gefunden")
+    return programm
 _SID_DARF_SCHREIBEN = {
     "S-1-5-18",                                                        # SYSTEM
     "S-1-5-32-544",                                                    # Administratoren
@@ -3447,9 +3451,17 @@ def msiexec_argumente(art: str, version: str) -> str:
     raise ValueError(f"Unbekannte Art: {art}")
 
 
+# PowerShell nimmt neben ' auch die typografischen Hochkommata als
+# Begrenzer einer Zeichenkette (Review M1).
+_PS_HOCHKOMMATA = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
 def powershell_text(wert: str) -> str:
-    """Ein Wert als PowerShell-Zeichenkette in Hochkommata, ' verdoppelt."""
-    return "'" + str(wert).replace("'", "''") + "'"
+    """Ein Wert als PowerShell-Zeichenkette in Hochkommata, jedes Hochkomma verdoppelt."""
+    text = str(wert)
+    for zeichen in _PS_HOCHKOMMATA:
+        text = text.replace(zeichen, zeichen * 2)
+    return "'" + text + "'"
 
 
 def acl_auswerten(daten) -> tuple[bool, str]:
@@ -3522,6 +3534,8 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
     """
     version = erklaerung["version"]
     argumente = msiexec_argumente(art, version)
+    # Vor dem ersten Schreiben: scheitert es hier, bleibt nichts zurueck.
+    programm = msiexec_programm()
     ziel = Path(ziel) if ziel else Path(install_ordner())
     if not ziel.is_symlink():
         ziel.mkdir(exist_ok=True)
@@ -3531,7 +3545,15 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
     name = f"co37-agent-{version}.msi"
     for alt in ziel.glob("co37-agent-*.msi"):
         if alt.name != name:
-            alt.unlink()
+            # Ein gesperrtes Altpaket (Virenscanner, Installer-Dienst) stoert
+            # msiexec nicht - es hat einen anderen Namen. Es darf die neue
+            # Installation nicht aufhalten (Review I1). Ein gesperrtes Paket
+            # GLEICHEN Namens laesst dagegen das Ersetzen unten scheitern,
+            # und der Auftrag bricht zu Recht ab.
+            try:
+                alt.unlink()
+            except OSError as exc:
+                log(f"{alt.name} nicht entfernt: {exc}", err=True)
     _schreibe_ersetzend(ziel / name, msi)
     _schreibe_ersetzend(ziel / "auftrag.json", json.dumps({
         "job_id": int(job_id), "art": art, "version": version,
@@ -3544,9 +3566,9 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
     # Akku haette nie installiert, und ein gezogener Stecker haette msiexec
     # mittendrin beendet. Alles im Skript ist fest oder ueber
     # powershell_text() gequotet; Programm und Argumente haengen nur an
-    # der gepruefen Version.
+    # der geprueften Version.
     skript = (
-        f"$a = New-ScheduledTaskAction -Execute {powershell_text(msiexec_programm())} "
+        f"$a = New-ScheduledTaskAction -Execute {powershell_text(programm)} "
         f"-Argument {powershell_text(argumente)}\n"
         "$p = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount "
         "-RunLevel Highest\n"

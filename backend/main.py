@@ -5150,8 +5150,8 @@ def _install_roll_weiter(session: Session, host) -> None:
 
     if zustand == "pilot" and host.id == stand.get("pilot"):
         try:
-            begin = ensure_utc(datetime.fromisoformat(stand.get("begin", "")))
-        except ValueError:
+            begin = ensure_utc(datetime.fromisoformat(stand.get("begin") or ""))
+        except (TypeError, ValueError):
             begin = jetzt
         letzter = session.exec(select(Job).where(
             Job.host_id == host.id, Job.job_type == JobType.install,
@@ -5172,7 +5172,7 @@ def _install_roll_weiter(session: Session, host) -> None:
                 return
             try:
                 erstmals = ensure_utc(datetime.fromisoformat(seit))
-            except ValueError:
+            except (TypeError, ValueError):
                 erstmals = jetzt
             if (jetzt - erstmals).total_seconds() / 60 >= PILOT_BESTAETIGUNG_MINUTEN:
                 stand["zustand"] = "rest" if stand.get("offen") else "done"
@@ -5191,8 +5191,8 @@ def _install_roll_weiter(session: Session, host) -> None:
     # meldet sich ja gerade nicht selbst.
     if zustand == "rest":
         try:
-            rest_seit = ensure_utc(datetime.fromisoformat(stand.get("rest_seit", "")))
-        except ValueError:
+            rest_seit = ensure_utc(datetime.fromisoformat(stand.get("rest_seit") or ""))
+        except (TypeError, ValueError):
             stand["rest_seit"] = jetzt.isoformat()
             _install_roll_schreiben(session, stand)
             rest_seit = jetzt
@@ -5202,11 +5202,35 @@ def _install_roll_weiter(session: Session, host) -> None:
             stand["offen"] = []
             stand["zustand"] = "done"
             _install_roll_schreiben(session, stand)
-            # Sichtbar machen, wer ohne Installation geblieben ist.
+            # Sichtbar machen, wer ohne Installation geblieben ist - mit
+            # Namen, eine Nummer sagt im Betrieb niemandem etwas (Review M6).
+            namen = []
+            for hid in stand["ausgelassen"]:
+                h = session.get(Host, hid)
+                namen.append(h.hostname if h else f"#{hid}")
             audit(session, "system", "install.rollout_ausgelassen",
-                  "Hosts " + ", ".join(str(i) for i in stand["ausgelassen"])
-                  + " nach 24 Stunden ohne Installation aus der Staffelung "
-                  "genommen")
+                  kurz(", ".join(namen) + " nach 24 Stunden ohne Installation "
+                       "aus der Staffelung genommen", AUDIT_DETAIL_MAX))
+            return
+
+    # Ein Pilot, der sich nie wieder meldet, haelt die Staffelung sonst fuer
+    # immer in der Pilotphase - sein eigener Zweig laeuft nur bei seinem
+    # eigenen Heartbeat (Review M5). Nach derselben Frist wie beim Rest
+    # endet sie als gescheitert.
+    if zustand == "pilot" and host.id != stand.get("pilot"):
+        try:
+            begin = ensure_utc(datetime.fromisoformat(stand.get("begin") or ""))
+        except (TypeError, ValueError):
+            stand["begin"] = jetzt.isoformat()
+            _install_roll_schreiben(session, stand)
+            begin = jetzt
+        if (jetzt - begin).total_seconds() >= INSTALL_REST_FRIST:
+            stand["zustand"] = "failed"
+            _install_roll_schreiben(session, stand)
+            pilot = session.get(Host, stand.get("pilot"))
+            audit(session, "system", "install.rollout_pilot_stumm",
+                  f"Pilot {pilot.hostname if pilot else stand.get('pilot')} hat "
+                  "sich 24 Stunden nicht gemeldet - Staffelung beendet")
             return
 
     if zustand == "rest" and host.id in (stand.get("offen") or []):
