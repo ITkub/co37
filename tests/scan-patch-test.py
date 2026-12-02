@@ -92,10 +92,11 @@ def scan_auftrag(host_id, patch_after=True, state=JobState.running):
         return job.id
 
 
-def melden(job_id, token, state=JobState.done):
+def melden(job_id, token, state=JobState.done, result=None):
     payload = main.AgentJobReport(
         job_id=job_id, report_id=os.urandom(8).hex(), state=state,
-        log="Pruefung fertig", error=None, result={}, reboot_required=None)
+        log="Pruefung fertig", error=None, result=result or {},
+        reboot_required=None)
     with Session(main.engine) as s:
         return asyncio.run(main.agent_report(
             payload=payload, x_agent_token=token, session=s))
@@ -279,6 +280,49 @@ neu_job = scan_auftrag(h8, patch_after=False)
 melden(neu_job, tok8, state=JobState.failed)
 check("Fehlmeldung eines Scans nach dem Pruefergebnis: Markierung gesetzt",
       host_lesen(h8).pruefung_fehlgeschlagen is True)
+
+# 0.54.0: ein Patchlauf, dessen Nachlauf-Scan scheiterte, meldet das im
+# Ergebnis. Dann gilt dieselbe Markierung - samt Zeitbedingung.
+print("--- gescheiterter Nachlauf-Scan im Patchbericht ---")
+
+
+def patch_laufend(host_id):
+    with Session(main.engine) as s:
+        j = Job(host_id=host_id, job_type=JobType.patch, params={},
+                state=JobState.running, started_at=main.utcnow())
+        s.add(j)
+        s.commit()
+        s.refresh(j)
+        return j.id
+
+
+h9, tok9 = wirt_anlegen(updates=1)
+melden(patch_laufend(h9), tok9, state=JobState.done,
+       result={"rebooting": False, "nachlauf_fehlgeschlagen": True})
+check("Patch done + nachlauf_fehlgeschlagen: Markierung gesetzt",
+      host_lesen(h9).pruefung_fehlgeschlagen is True)
+ergebnis_melden(tok9)
+melden(patch_laufend(h9), tok9, state=JobState.failed,
+       result={"nachlauf_fehlgeschlagen": True})
+check("Patch failed + nachlauf_fehlgeschlagen: Markierung gesetzt",
+      host_lesen(h9).pruefung_fehlgeschlagen is True)
+ergebnis_melden(tok9)
+melden(patch_laufend(h9), tok9, state=JobState.done,
+       result={"rebooting": False})
+check("Patch ohne Vermerk: keine Markierung",
+      host_lesen(h9).pruefung_fehlgeschlagen is False)
+melden(patch_laufend(h9), tok9, state=JobState.done,
+       result={"nachlauf_fehlgeschlagen": "true"})
+check("Vermerk als Text statt true: keine Markierung",
+      host_lesen(h9).pruefung_fehlgeschlagen is False)
+_alt_patch = patch_laufend(h9)
+time.sleep(0.05)
+ergebnis_melden(tok9)
+time.sleep(0.05)
+melden(_alt_patch, tok9, state=JobState.done,
+       result={"nachlauf_fehlgeschlagen": True})
+check("gepufferter Patchbericht vor neuerem Pruefergebnis: keine Markierung",
+      host_lesen(h9).pruefung_fehlgeschlagen is False)
 
 print(f"\nFehler: {fails}")
 print("Reihe vollstaendig")

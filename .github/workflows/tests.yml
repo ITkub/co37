@@ -44,9 +44,14 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v4
+      # v6 beider Actions laufen auf Node.js 24; v4/v5 liefen auf Node.js 20,
+      # das GitHub abkuendigt (Warnung seit 2026-11-29). Gelesen am
+      # 2026-12-02 auf den Release-Seiten: setup-python v6.0.0 verlangt
+      # einen Runner ab v2.327.1 (die gehosteten erfuellen das); checkout
+      # v6.1.0 aendert nur pull_request_target, das hier nicht vorkommt.
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 

@@ -780,7 +780,8 @@ print("\n=== Reihenfolge der zypper-Optionen ===")
 ZYPPER_GLOBAL = {"--non-interactive", "-n", "--quiet", "-q",
                  "--no-refresh", "--xmlout", "--terse"}
 ZYPPER_VERBEN = {"refresh", "update", "patch", "install", "dup",
-                 "list-updates", "needs-rebooting", "ps", "search"}
+                 "list-updates", "needs-rebooting", "ps", "search",
+                 "purge-kernels"}
 
 _baum = ast.parse(quelle_agent)
 _listen = []
@@ -1030,6 +1031,95 @@ check("apt-get update mit Code 100: Warnung im Protokoll",
 
 
 # ======================================================================
+# Scanfehler bei dnf und zypper (0.54.0)
+# ======================================================================
+print()
+print("--- Scanfehler bei dnf und zypper ---")
+
+_DNF_ZEILE = "bash.x86_64    5.2.26-4.el10    baseos\n"
+_ZYP_TAB = ("S | Repository | Name | Current Version | Available Version | Arch\n"
+            "v | repo-oss   | bash | 5.2-1           | 5.2-2             | x86_64\n")
+
+
+def _rpm_scan(mgr, antworten):
+    """scan_linux() mit mgr; antworten: Schluessel -> (code, ausgabe)."""
+    _scan_log.clear()
+
+    def _r(cmd, timeout=None, **kw):
+        if mgr == "dnf":
+            schluessel = "sec" if "--security" in cmd else "haupt"
+        elif "refresh" in cmd:
+            schluessel = "refresh"
+        elif "list-updates" in cmd:
+            schluessel = "lu"
+        else:
+            schluessel = "dry"
+        return antworten.get(schluessel, (0, ""))
+
+    echt = (agent.paketmanager, agent.run, agent.log)
+    agent.paketmanager = lambda: mgr
+    agent.run = _r
+    agent.log = lambda msg, err=False: _scan_log.append(msg)
+    try:
+        try:
+            return agent.scan_linux()
+        except Exception as exc:  # noqa: BLE001
+            return exc
+    finally:
+        agent.paketmanager, agent.run, agent.log = echt
+
+
+_e = _rpm_scan("dnf", {"haupt": (100, _DNF_ZEILE), "sec": (0, "")})
+check("dnf: Code 100 und leere Sicherheitsliste -> ein Update",
+      isinstance(_e, list) and len(_e) == 1 and _e[0]["id"] == "bash", repr(_e))
+_e = _rpm_scan("dnf", {"haupt": (0, ""), "sec": (0, "")})
+check("dnf: Code 0 -> leere Liste", _e == [], repr(_e))
+_e = _rpm_scan("dnf", {"haupt": (1, "Error: Failed to download metadata for repo 'x'"),
+                       "sec": (0, "")})
+check("dnf: Code 1 -> RuntimeError mit Code und Ausgabe",
+      isinstance(_e, RuntimeError)
+      and str(_e).startswith("dnf-Scan fehlgeschlagen (Code 1)")
+      and "Failed to download" in str(_e), repr(_e))
+_e = _rpm_scan("dnf", {"haupt": (100, _DNF_ZEILE), "sec": (1, "Error: kaputt")})
+check("dnf: Sicherheitsabfrage Code 1 -> RuntimeError",
+      isinstance(_e, RuntimeError) and "Code 1" in str(_e), repr(_e))
+
+_e = _rpm_scan("zypper", {"lu": (0, _ZYP_TAB)})
+check("zypper: list-updates 0 -> ein Update",
+      isinstance(_e, list) and len(_e) == 1 and _e[0]["id"] == "bash", repr(_e))
+_e = _rpm_scan("zypper", {"lu": (100, _ZYP_TAB)})
+check("zypper: list-updates 100 (Hinweis) -> kein Fehler",
+      isinstance(_e, list) and len(_e) == 1, repr(_e))
+_e = _rpm_scan("zypper", {"lu": (106, _ZYP_TAB)})
+check("zypper: list-updates 106 -> Updates und Warnung",
+      isinstance(_e, list) and len(_e) == 1
+      and any("106" in z for z in _scan_log), (repr(_e), _scan_log))
+_e = _rpm_scan("zypper", {"lu": (4, "Problem retrieving files from 'repo-oss'.")})
+check("zypper: list-updates 4 -> RuntimeError mit Code und Ausgabe",
+      isinstance(_e, RuntimeError)
+      and str(_e).startswith("zypper-Scan fehlgeschlagen (Code 4)")
+      and "Problem retrieving" in str(_e), repr(_e))
+_e = _rpm_scan("zypper", {"refresh": (4, "Problem"), "lu": (0, _ZYP_TAB)})
+check("zypper: refresh 4 -> nur Warnung, Scan laeuft",
+      isinstance(_e, list) and len(_e) == 1
+      and any("Code 4" in z for z in _scan_log), (repr(_e), _scan_log))
+_e = _rpm_scan("zypper", {"lu": (0, _ZYP_TAB), "dry": (7, "System management is locked")})
+check("zypper: Sicherheits-Trockenlauf 7 -> RuntimeError",
+      isinstance(_e, RuntimeError) and "Code 7" in str(_e), repr(_e))
+# Gesamtpruefung, Befund 2: run() meldet eine Zeitueberschreitung als 124.
+# Nur 100 bis 107 sind zypper-Hinweise; 124 ist ein Fehler.
+_e = _rpm_scan("zypper", {"lu": (124, "Zeitueberschreitung")})
+check("zypper: list-updates Zeitueberschreitung (124) -> RuntimeError",
+      isinstance(_e, RuntimeError) and "Code 124" in str(_e), repr(_e))
+_e = _rpm_scan("zypper", {"lu": (0, _ZYP_TAB), "dry": (124, "Zeitueberschreitung")})
+check("zypper: Trockenlauf Zeitueberschreitung (124) -> RuntimeError",
+      isinstance(_e, RuntimeError) and "Code 124" in str(_e), repr(_e))
+_e = _rpm_scan("zypper", {"lu": (0, _ZYP_TAB), "dry": (102, "")})
+check("zypper: Sicherheits-Trockenlauf 102 (Neustart-Hinweis) -> kein Fehler",
+      isinstance(_e, list) and len(_e) == 1, repr(_e))
+
+
+# ======================================================================
 # Kernel aufraeumen
 # ======================================================================
 print()
@@ -1252,6 +1342,22 @@ if callable(_kauf) and hasattr(agent, "kernel_vergleich"):
         (0, f"Purg linux-image-{_v43} []\nPurg grub-pc [1] []\n"))
     check("fremdes Purg: kein 'purge -y', Name im Protokoll",
           not _str and any("grub-pc" in z for z in _sk.zeilen), _sk.zeilen)
+    # 0.54.0: auch Installieren oder Konfigurieren in der Simulation ist
+    # fremd - ein purge, der etwas nachzieht, ist nicht mehr "nur alte
+    # Kernel entfernen".
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK + "Inst libfoo1 (1.0 stable [amd64])\n"))
+    check("Simulation mit Inst: kein 'purge -y', Name im Protokoll",
+          not _str and any("libfoo1" in z for z in _sk.zeilen), _sk.zeilen)
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK + "Conf grub-pc (2.12 stable [amd64])\n"))
+    check("Simulation mit Conf eines fremden Pakets: kein 'purge -y'",
+          not _str and any("grub-pc" in z for z in _sk.zeilen), _sk.zeilen)
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_FREMD))
+    check("abgebrochene Simulation: keine Zeile 'entferne ' im Protokoll",
+          not any("entferne " in z for z in _sk.zeilen), _sk.zeilen)
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK))
+    check("bestandene Simulation: genau eine Zeile 'entferne ', danach der Purge",
+          sum("entferne " in z for z in _sk.zeilen) == 1 and len(_str) == 1,
+          _sk.zeilen)
     _auf, _str, _sk = _aufraeum_lauf((100, "E: kaputt\n" + _SIM_OK))
     check("Simulation mit Code 100: nicht purgen",
           not _str and any("100" in z for z in _sk.zeilen), _sk.zeilen)
@@ -1315,6 +1421,88 @@ if callable(_vg):
 
 
 # ======================================================================
+# Kernel aufraeumen auf SUSE (0.54.0)
+# ======================================================================
+print()
+print("--- Kernel aufraeumen: SUSE ---")
+
+# Gemessen auf openSUSE Leap 16.0 (LC_ALL=C), gekuerzt.
+_ZYP_PK = ("Running kernel arch: x86_64\n\nResolving package dependencies...\n\n"
+           "The following 4 packages are going to be REMOVED:\n"
+           "  kernel-default-6.12.0-160000.35.1 kernel-default-6.12.0-160000.37.1\n"
+           "  kernel-default-extra-6.12.0-160000.35.1 kernel-default-extra-6.12.0-160000.37.1\n"
+           "\n4 packages to remove.\n")
+
+
+def _zyp_aufraeumen(dry, echt_code=0, laufend="6.12.0-160000.41-default"):
+    """kernel_aufraeumen() auf zypper; gibt (Aufrufe, Streams, Sink)."""
+    aufrufe, strome, sink = [], [], _Sink()
+
+    def _r(cmd, timeout=None, **kw):
+        aufrufe.append(list(cmd))
+        return dry if "--dry-run" in cmd else (0, "")
+
+    def _s(cmd, sink_, timeout=7200, progress_prefix=None):
+        strome.append(list(cmd))
+        return echt_code
+
+    echt = (agent.run, agent.run_streaming, agent.paketmanager, agent.is_proxmox, os.uname)
+    agent.run, agent.run_streaming = _r, _s
+    agent.paketmanager = lambda: "zypper"
+    agent.is_proxmox = lambda: False
+    os.uname = lambda: _FakeUname(laufend)
+    try:
+        agent.kernel_aufraeumen(sink)
+    finally:
+        (agent.run, agent.run_streaming, agent.paketmanager, agent.is_proxmox,
+         os.uname) = echt
+    return aufrufe, strome, sink
+
+
+_a, _s, _k = _zyp_aufraeumen((0, _ZYP_PK))
+check("SUSE: Trockenlauf von purge-kernels vor dem echten Lauf",
+      any(c[:1] == ["zypper"] and "purge-kernels" in c and "--dry-run" in c for c in _a),
+      _a)
+check("SUSE: genau ein echter 'zypper -n purge-kernels'",
+      len(_s) == 1 and _s[0][0] == "zypper" and "purge-kernels" in _s[0]
+      and "--dry-run" not in _s[0] and "--non-interactive" in _s[0], _s)
+check("SUSE: Protokoll nennt die zu entfernenden Pakete",
+      any("kernel-default-6.12.0-160000.35.1" in z for z in _k.zeilen), _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((0, _ZYP_PK.replace(
+    "kernel-default-extra-6.12.0-160000.37.1", "grub2-2.12-1")))
+check("SUSE: Trockenlauf entfernt ein Nicht-Kernel-Paket -> Abbruch",
+      not _s and any("grub2" in z for z in _k.zeilen), _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((0, _ZYP_PK + "\nThe following NEW package is going to be installed:\n  foo\n"))
+check("SUSE: Trockenlauf installiert etwas -> Abbruch",
+      not _s and any("foo" in z for z in _k.zeilen), _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((7, "System management is locked"))
+check("SUSE: Trockenlauf Code 7 -> kein Lauf, Code im Protokoll",
+      not _s and any("Code 7" in z for z in _k.zeilen), _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((0, "Resolving package dependencies...\n\nNothing to do.\n"))
+check("SUSE: nichts zu entfernen -> kein Lauf",
+      not _s and any("nichts zu entfernen" in z for z in _k.zeilen), _k.zeilen)
+# Gesamtpruefung, Befund 3: ohne 'running' in multiversion.kernels wuerde
+# purge-kernels nach dem Patchen den noch laufenden Kernel entfernen.
+_a, _s, _k = _zyp_aufraeumen((0, _ZYP_PK), laufend="6.12.0-160000.37-default")
+check("SUSE: Trockenlauf wuerde den laufenden Kernel entfernen -> Abbruch",
+      not _s and any("laufend" in z and "6.12.0-160000.37" in z for z in _k.zeilen),
+      _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((0, _ZYP_PK), laufend="6.12.0-160000.3-default")
+check("SUSE: Versionspraefix (…000.3 vs …000.35) ist kein Treffer",
+      len(_s) == 1, _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((124, "Zeitueberschreitung"))
+check("SUSE: Trockenlauf Zeitueberschreitung -> kein Lauf",
+      not _s and any("Code 124" in z for z in _k.zeilen), _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((0, _ZYP_PK), echt_code=124)
+check("SUSE: echter Lauf Zeitueberschreitung -> Fehlzeile, nicht 'entfernt'",
+      any("Code 124" in z and "fehlgeschlagen" in z for z in _k.zeilen)
+      and not any("alte Kernel entfernt" in z for z in _k.zeilen), _k.zeilen)
+_a, _s, _k = _zyp_aufraeumen((0, _ZYP_PK), echt_code=8)
+check("SUSE: echter Lauf scheitert -> Fehlzeile mit Code, kein Wurf",
+      any("Code 8" in z and "fehlgeschlagen" in z for z in _k.zeilen), _k.zeilen)
+
+
+# ======================================================================
 # Faehigkeit und Heartbeat
 # ======================================================================
 print()
@@ -1325,7 +1513,7 @@ if callable(_moeg):
     _echt_f = (agent.paketmanager, agent.is_proxmox)
     try:
         for _mgr, _pve, _soll in (("apt", False, True), ("apt", True, False),
-                                  ("zypper", False, False),
+                                  ("zypper", False, True),
                                   ("dnf", False, False), ("", False, False)):
             agent.paketmanager = lambda m=_mgr: m
             agent.is_proxmox = lambda p=_pve: p
@@ -1363,22 +1551,30 @@ _ATTR = ("api", "reboot_reasons", "IS_WINDOWS", "patch_linux", "do_scan",
          "reboot_required_strong")
 
 
-def _job(params, patch_ok):
+_BERICHTE = []
+
+
+def _job(params, patch_ok, scan_wirft=False, neustart=False):
     """handle_job(patch) mit Attrappen; Aufrufe von kernel_aufraeumen."""
     echt = {n: getattr(agent, n) for n in _ATTR}
     gerufen = []
     reihe = []
-    agent.api = lambda *a, **kw: {}
-    agent.reboot_reasons = lambda: []
-    agent.reboot_required_strong = lambda: False
+    _BERICHTE.clear()
+    agent.api = lambda *a, **kw: {"approved": False, "reason": "Test"}
+    agent.reboot_reasons = lambda: (["kernel"] if neustart else [])
+    agent.reboot_required_strong = lambda: neustart
     agent.IS_WINDOWS = False
     agent.patch_linux = lambda sink: patch_ok
     agent.kernel_aufraeumen = lambda sink: (gerufen.append(1),
                                             reihe.append("kern"))
-    agent.do_scan = lambda job_id=None: (reihe.append("scan"),
-                                         {"found": 0})[1]
+    def _scan(job_id=None):
+        reihe.append("scan")
+        if scan_wirft:
+            raise RuntimeError("apt-Simulation fehlgeschlagen (Code 100)")
+        return {"found": 0}
+    agent.do_scan = _scan
     agent.trigger_reboot = lambda d: None
-    agent.bericht_abliefern = lambda b: True
+    agent.bericht_abliefern = lambda b: (_BERICHTE.append(b), True)[1]
     try:
         agent.handle_job({"id": 1, "type": "patch", "params": params})
     finally:
@@ -1400,6 +1596,33 @@ for _txt, _par, _ok in (("Parameter falsch", {"kernel_aufraeumen": False}, True)
     _n, _ = _job(_par, _ok)
     check(f"{_txt}: kein Aufruf", _n == 0, _n)
 
+
+
+# 0.54.0: scheitert der Nachlauf-Scan, steht das im Patchbericht - sonst
+# bliebe der Host trotz kaputter Pruefung unmarkiert.
+print("--- Nachlauf-Scan im Patchbericht ---")
+
+
+def _ergebnis():
+    return [b.get("result") or {} for b in _BERICHTE]
+
+
+_job({}, True, scan_wirft=True)
+check("Nachlauf scheitert, Patch ok: Bericht traegt nachlauf_fehlgeschlagen",
+      _BERICHTE and all(e.get("nachlauf_fehlgeschlagen") is True for e in _ergebnis()),
+      _BERICHTE)
+_job({}, False, scan_wirft=True)
+check("Nachlauf scheitert, Patch gescheitert: Vermerk auch dort",
+      _BERICHTE and _BERICHTE[-1].get("state") == "failed"
+      and _ergebnis()[-1].get("nachlauf_fehlgeschlagen") is True, _BERICHTE)
+_job({}, True, scan_wirft=True, neustart=True)
+check("Nachlauf scheitert, Neustart nicht freigegeben: Vermerk im Bericht",
+      _BERICHTE and _ergebnis()[-1].get("nachlauf_fehlgeschlagen") is True
+      and _ergebnis()[-1].get("reboot_required") is True, _BERICHTE)
+_job({}, True)
+check("Nachlauf ok: kein Vermerk",
+      _BERICHTE and all("nachlauf_fehlgeschlagen" not in e for e in _ergebnis()),
+      _BERICHTE)
 
 print(f"\nFehler: {fails}")
 print("Reihe vollstaendig")

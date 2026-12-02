@@ -134,6 +134,11 @@ Hosts anlegen und keine Konfiguration ändern können.
 
 Ab Checkmk 2.4 existiert **kein** Benutzer `automation` mehr von Haus aus.
 
+**Geprüfte Fassungen:** Checkmk 2.3 (2.3.0p52, Raw) und 2.4 (2.4.0p25).
+Gemessen wurden Verbindungstest, Hostliste, Downtime setzen, auflisten und
+aufheben. Bis 0.53.0 schlug das Aufheben in beiden Fassungen still fehl
+(Checkmk verlangt dabei die Site); die Downtime lief dann nur aus.
+
 ### 2.3 In CO-37 eintragen
 
 **Einstellungen → Checkmk.** URL, Site, Benutzer, Secret. Die Verbindung wird
@@ -445,13 +450,35 @@ aber kein Checkmk-Host verknüpft, fehlt der Downtime-Haken, und eine
 ausdrückliche Warnung sagt, dass das Monitoring Alarm schlagen wird. Ohne
 Checkmk gibt es weder Haken noch Warnung.
 
-**Alte Kernel aufräumen** (nur Debian und Ubuntu, nicht Proxmox VE): ein
+**Alte Kernel aufräumen** (Debian, Ubuntu und SUSE, nicht Proxmox VE): ein
 Schalter je Host im Reiter *Update planen* und einer für alle unter
 *Einstellungen → Agents*. Ist er an, entfernt der Agent nach einem
-erfolgreichen Patchlauf alte Kernel derselben Variante. Es bleiben der
-laufende, jeder neuere und der nächstältere als Rückweg. Vorher simuliert er
-das Entfernen; stünde dabei irgendein anderes Paket auf der Liste, bricht er
-ab und entfernt nichts. Ab Werk ist der Schalter aus.
+erfolgreichen Patchlauf alte Kernel. Ab Werk ist der Schalter aus.
+
+- *Debian und Ubuntu:* Kernel derselben Variante. Es bleiben der laufende,
+  jeder neuere und der nächstältere als Rückweg.
+- *SUSE:* `zypper purge-kernels` nach der Regel in `/etc/zypp/zypp.conf`
+  (`multiversion.kernels`, ab Werk der neueste, der vorherige und der
+  laufende). Auf openSUSE Leap 16.0 fehlt der Dienst, der das sonst beim
+  Start erledigt; dort lagen ohne ihn sechs Kernelversionen.
+- *Red Hat und Verwandte:* nicht nötig. dnf begrenzt die Zahl selbst
+  (`installonly_limit` in `/etc/dnf/dnf.conf`, ab Werk 3).
+
+Vorher simuliert der Agent das Entfernen. Würde dabei irgendein anderes
+Paket entfernt, installiert oder umkonfiguriert, bricht er ab und entfernt
+nichts.
+
+**Prüfung fehlgeschlagen.** Scheitert die Update-Suche, zeigt CO-37 das am
+Host, in der Hostliste und in Checkmk (WARN) an, statt „keine Updates" zu
+melden. Ausgewertet werden die Rückgabewerte von apt, dnf und zypper. Unter
+apt und zypper führt eine einzelne nicht erreichbare Paketquelle nur zu
+einer Warnung im Protokoll, solange die übrigen gelesen werden. Unter dnf
+ist sie ein Scanfehler: dnf bricht dann selbst ab (`skip_if_unavailable`
+ist ab Werk aus), und eine übersprungene Quelle wäre sonst gar nicht zu
+sehen. Markiert wird auch, wenn die
+Suche direkt nach einem Patchlauf scheitert oder der Server einen
+laufenden Suchauftrag abbrechen muss. Die nächste erfolgreiche Suche nimmt
+die Markierung zurück.
 
 ---
 

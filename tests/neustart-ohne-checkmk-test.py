@@ -215,6 +215,55 @@ with TestClient(main.app) as klient:
     check("Kette aus dem eigenen Zeitplan: Nachschlag ohne source_area_id",
           p.get("followup") is True and "source_area_id" not in p, p)
 
+    # 0.54.0: in einer Bereichskette gelten auch Neustart und Downtime-Dauer
+    # des Bereichs, nicht die des Hosts.
+    print("--- Der Nachschlag nimmt Neustart und Downtime vom Bereich ---")
+
+    def bereich_setzen(area_id, **felder):
+        with main.Session(main.engine) as s:
+            a = s.get(models.Area, area_id)
+            for k, v in felder.items():
+                setattr(a, k, v)
+            s.add(a)
+            s.commit()
+
+    host_setzen(hid, patch_auto_reboot=False, downtime_minutes=15)
+    bereich_setzen(vid, patch_auto_reboot=True, downtime_minutes=45)
+    p = nachschlag_nach({"scheduled": True, "source_area_id": vid, "reboot_if_needed": True})
+    check("Bereichskette: reboot_if_needed vom Bereich (True)",
+          p.get("reboot_if_needed") is True, p)
+    check("Bereichskette: downtime_minutes vom Bereich (45)",
+          p.get("downtime_minutes") == 45, p)
+    host_setzen(hid, patch_auto_reboot=True, downtime_minutes=15)
+    bereich_setzen(vid, patch_auto_reboot=False, downtime_minutes=45)
+    p = nachschlag_nach({"scheduled": True, "source_area_id": vid, "reboot_if_needed": False})
+    check("Bereichskette, Bereich ohne Neustart: reboot_if_needed False",
+          p.get("reboot_if_needed") is False, p)
+    p = nachschlag_nach({"scheduled": True, "reboot_if_needed": True})
+    check("eigene Kette: Werte des Hosts (True, 15)",
+          p.get("reboot_if_needed") is True and p.get("downtime_minutes") == 15, p)
+    p = nachschlag_nach({"scheduled": True, "source_area_id": 999999, "reboot_if_needed": True})
+    check("Bereich gibt es nicht mehr: Werte des Hosts, kein Absturz",
+          p.get("followup") is True and p.get("reboot_if_needed") is True
+          and p.get("downtime_minutes") == 15, p)
+    # Gesamtpruefung, Befund 4: massgeblich ist, was der ERoeffner tat.
+    # Eine Bereichseinstellung, die mitten in der Kette geaendert wird,
+    # aendert den Nachschlag nicht.
+    host_setzen(hid, patch_auto_reboot=False, downtime_minutes=15)
+    bereich_setzen(vid, patch_auto_reboot=False, downtime_minutes=45)
+    p = nachschlag_nach({"scheduled": True, "source_area_id": vid,
+                         "reboot_if_needed": True, "downtime_minutes": 20})
+    check("Eroeffner mit Neustart, Bereich inzwischen ohne: Nachschlag startet neu",
+          p.get("reboot_if_needed") is True and p.get("downtime_minutes") == 20, p)
+    # Manueller Bereichslauf: nur source_area_id. Der Eroeffner startete nach
+    # host.auto_reboot neu (Vorgabe in agent_pre_reboot) - der Nachschlag
+    # muss dasselbe tun, also keinen eigenen Wert setzen.
+    p = nachschlag_nach({"source_area_id": vid})
+    check("manueller Bereichslauf: Nachschlag ohne eigenes reboot_if_needed",
+          p.get("followup") is True and "reboot_if_needed" not in p, p)
+    bereich_setzen(vid, patch_auto_reboot=False, downtime_minutes=30)
+    host_setzen(hid, patch_auto_reboot=False, downtime_minutes=30)
+
     print("--- Bereichslauf, Bereich ohne Ziel, Host verknuepft ---")
     host_setzen(hid, area_id=aid, checkmk_hosts=["web-eigen"])
     main.downtime_targets = ziele_mitschneiden

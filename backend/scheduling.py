@@ -381,20 +381,25 @@ def job_vom_server_abbrechen(job: Job, now: datetime, grund: str) -> None:
 # und boot_time.
 
 
-def _ketten_bereich(session: Session, host: Host) -> Optional[int]:
+def _ketten_eroeffner(session: Session, host: Host) -> dict:
     """
-    source_area_id des Patchlaufs, der die laufende Nachschlag-Kette
-    eroeffnet hat: der juengste Patch-Auftrag des Hosts, der selbst kein
-    Nachschlag ist. None, wenn er keinen Bereich trug.
+    params des Patchlaufs, der die laufende Nachschlag-Kette eroeffnet hat:
+    der juengste Patch-Auftrag des Hosts, der selbst kein Nachschlag ist.
+    Leer, wenn es keinen gibt.
     """
     for job in session.exec(
             select(Job).where(Job.host_id == host.id, Job.job_type == JobType.patch)
             .order_by(Job.created_at.desc(), Job.id.desc()).limit(20)).all():
         params = job.params or {}
         if not params.get("followup"):
-            bereich = params.get("source_area_id")
-            return bereich if isinstance(bereich, int) else None
-    return None
+            return dict(params)
+    return {}
+
+
+def _ketten_bereich(session: Session, host: Host) -> Optional[int]:
+    """source_area_id des Eroeffners, None, wenn er keinen Bereich trug."""
+    bereich = _ketten_eroeffner(session, host).get("source_area_id")
+    return bereich if isinstance(bereich, int) else None
 
 
 def patch_auftraege_planen(session: Session, host: Host, payload) -> None:
@@ -430,12 +435,21 @@ def patch_auftraege_planen(session: Session, host: Host, payload) -> None:
             session.add(host)
         elif not patch_job_open():
             host.patch_followup_left -= 1
-            params = {
-                "scheduled": True,
-                "followup": True,
-                "reboot_if_needed": host.patch_auto_reboot,
-                "downtime_minutes": host.downtime_minutes,
-            }
+            # Der Nachschlag tut, was der Eroeffner der Kette tat (0.54.0,
+            # Gesamtpruefung Befund 4): reboot_if_needed und
+            # downtime_minutes kommen aus dessen params. Fehlt
+            # reboot_if_needed dort - ein manueller Bereichslauf schickt nur
+            # source_area_id -, fehlt es auch hier, und agent_pre_reboot
+            # nimmt wie beim Eroeffner host.auto_reboot. Fehlt die
+            # Downtime-Dauer, gilt die des Bereichs, sonst die des Hosts.
+            # Eine Einstellung, die mitten in der Kette geaendert wird,
+            # aendert den Nachschlag so nicht.
+            eroeffner = _ketten_eroeffner(session, host)
+            params = {"scheduled": True, "followup": True}
+            if not eroeffner:
+                params["reboot_if_needed"] = host.patch_auto_reboot
+            elif isinstance(eroeffner.get("reboot_if_needed"), bool):
+                params["reboot_if_needed"] = eroeffner["reboot_if_needed"]
             # Hat ein Bereichslauf die Kette eroeffnet, gilt fuer die Downtime
             # auch beim Nachschlag die Verknuepfung des Bereichs - wie beim
             # Eroeffner. Eroeffnete der eigene Zeitplan des Hosts sie, bleibt
@@ -443,8 +457,16 @@ def patch_auftraege_planen(session: Session, host: Host, payload) -> None:
             # wo der erste Neustart derselben Kette keine hatte (abschliessende
             # Pruefung Release B, I1).
             bereich = _ketten_bereich(session, host)
+            area = session.get(Area, bereich) if bereich is not None else None
             if bereich is not None:
                 params["source_area_id"] = bereich
+            dauer = eroeffner.get("downtime_minutes")
+            if isinstance(dauer, int) and not isinstance(dauer, bool):
+                params["downtime_minutes"] = dauer
+            elif area is not None:
+                params["downtime_minutes"] = area.downtime_minutes
+            else:
+                params["downtime_minutes"] = host.downtime_minutes
             session.add(Job(
                 host_id=host.id,
                 job_type=JobType.patch,
@@ -656,6 +678,22 @@ def auftraege_aufraeumen(
 
     booted_at = boot_zeit(payload, now)
 
+    def abbrechen(job: Job, grund: str) -> None:
+        # Ein Scan, den der Server aufgibt, ist eine gescheiterte Pruefung
+        # wie einer, den der Agent als failed meldet (0.54.0). Ein
+        # WARTENDER Scan, der oben verfaellt, markiert nicht: der Host war
+        # offline, und das zeigt schon der Offline-Zustand.
+        #
+        # Dieselbe Zeitbedingung wie in agent_report: kam das Ergebnis
+        # dieses Scans an (last_scan nach dem Start) und ging nur der
+        # Abschlussbericht verloren, ist die Pruefung nicht gescheitert.
+        job_vom_server_abbrechen(job, now, grund)
+        lief_ab = job.started_at or job.created_at
+        if job.job_type == JobType.scan and (
+                host.last_scan is None or lief_ab is None or lief_ab > host.last_scan):
+            host.pruefung_fehlgeschlagen = True
+            session.add(host)
+
     for job in session.exec(
         select(Job).where(
             Job.host_id == host.id,
@@ -669,7 +707,7 @@ def auftraege_aufraeumen(
         # gleich gehen. Ohne ihn koennte ein Auftrag, der Sekunden nach dem
         # Start begonnen hat, faelschlich als abgeschnitten gelten.
         if booted_at and job.started_at < booted_at - timedelta(minutes=2):
-            job_vom_server_abbrechen(job, now, (
+            abbrechen(job, (
                 "Abgebrochen: der Host hat neu gestartet, waehrend der Auftrag "
                 "lief. Der Agent kann ihn nach einem Neustart nicht "
                 "fortsetzen."
@@ -685,7 +723,7 @@ def auftraege_aufraeumen(
         # Regel samt ihren beiden Ausnahmen steht in job_verstummt().
         if job_verstummt(job, now):
             still_seit = job.last_progress_at or job.started_at
-            job_vom_server_abbrechen(job, now, (
+            abbrechen(job, (
                 f"Abgebrochen: seit "
                 f"{int((now - still_seit).total_seconds() // 60)} Minuten "
                 f"keine Ausgabe mehr, obwohl der Host sich meldet. Der "
@@ -696,7 +734,7 @@ def auftraege_aufraeumen(
 
         if now - job.started_at <= limit:
             continue
-        job_vom_server_abbrechen(job, now, (
+        abbrechen(job, (
             f"Abgebrochen: seit {int((now - job.started_at).total_seconds() // 60)} "
             f"Minuten ohne Rueckmeldung (Grenze "
             f"{int(limit.total_seconds() // 60)} Minuten). Der Agent hat den "

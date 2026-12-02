@@ -1929,9 +1929,13 @@ document.getElementById("dtSet").onclick = async () => {
 document.getElementById("dtClear").onclick = async () => {
   if (!confirm(t("ask.cancel_downtimes"))) return;
   const res = await api("DELETE", `/api/v1/hosts/${EDIT_ID}/downtime`);
+  // Wie bei dtSet: was Checkmk abgewiesen hat, steht dabei (0.54.0).
+  const fehl = Object.keys(res.failed||{});
   document.getElementById("dtOut").textContent =
-    t("dt.result_cleared") + Object.entries(res.removed||{}).map(([k,v]) => `${k} (${v})`).join(", ");
-  toast(t("msg.downtime_cancelled"));
+    t("dt.result_cleared") + Object.entries(res.removed||{}).map(([k,v]) => `${k} (${v})`).join(", ")
+    + (fehl.length ? t("dt.result_failed", { liste: fehl.join(", ") }) : "");
+  if (fehl.length) toast(t("dt.result_failed", { liste: fehl.join(", ") }).trim(), true);
+  else toast(t("msg.downtime_cancelled"));
 };
 document.getElementById("dtList").onclick = async () => {
   const res = await api("GET", `/api/v1/hosts/${EDIT_ID}/downtime`);
@@ -2278,8 +2282,10 @@ async function kernelAufraeumenKlick(){
     let frisch;
     try { frisch = await api("GET", "/api/v1/kernel-aufraeumen"); }
     catch(e){ kaGlobal.checked = false; return; }
-    if (frisch.aus && frisch.aus.length
-        && !confirm(t("ask.kernel_alle", { hosts: frisch.aus.join(", ") }))){
+    // Wartende Hosts schaltet der Server mit; sie gehoeren in die Rueckfrage.
+    const aus = (frisch.aus || []).concat(frisch.aus_wartend || []);
+    if (aus.length
+        && !confirm(t("ask.kernel_alle", { hosts: aus.join(", ") }))){
       kaGlobal.checked = false;
       return;
     }
