@@ -139,8 +139,12 @@ logger = logging.getLogger(__name__)
 #    Dazu host.pruefung_fehlgeschlagen (BOOLEAN DEFAULT 0): die letzte
 #    Pruefung ist fehlgeschlagen, die Zahl der Updates ist dann veraltet.
 #    Hier ist DEFAULT 0 richtig - "nicht fehlgeschlagen" ist der Normalfall.
-#    Ein Rueckschritt auf 26 ist unkritisch: die aeltere Fassung kennt die
-#    Spalten nicht und schreibt sie nie; sie bleiben stehen.
+#    Der DEFAULT steht auch im Modell (server_default), denn der Umbau
+#    (F-71) legt die Tabelle aus dem Modell neu an und die Spalte ist dort
+#    NOT NULL. Ohne DEFAULT scheiterte nach einem Rueckschritt auf 26 jedes
+#    INSERT in host (die aeltere Fassung kennt die Spalte nicht): die
+#    Anmeldung eines Agenten gaebe 500. Mit DEFAULT bleiben die Spalten
+#    stehen und der Rueckschritt ist unkritisch.
 SCHEMA_VERSION = 27
 
 # Spalten, die es in 0.4.0 gibt. Fehlen sie, werden sie ergaenzt.
