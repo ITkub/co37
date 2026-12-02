@@ -33,7 +33,7 @@ import urllib3
 import requests
 from requests.adapters import HTTPAdapter
 
-AGENT_VERSION = "0.53.0"
+AGENT_VERSION = "0.54.0"
 IS_WINDOWS = platform.system() == "Windows"
 
 
