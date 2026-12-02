@@ -252,6 +252,7 @@ REIHEN=(
   "kernel-aufraeumen $PY tests/kernel-aufraeumen-test.py"
   "checkmk-anbindung $PY tests/checkmk-anbindung-test.py"
   "neustart-ohne-checkmk $PY tests/neustart-ohne-checkmk-test.py"
+  "haertung-b      $PY tests/haertung-b-test.py"
   "eingaben        $PY tests/eingaben-test.py"
   "frontend        node tests/frontend-test.js PORT SESSION frontend/index.html"
   "jobstille       $PY tests/jobstille-test.py"

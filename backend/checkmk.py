@@ -7,6 +7,7 @@ API-Version 1.0, Basis-URL:
 Authentifizierung ueber Automation-User:
     Authorization: Bearer <username> <secret>
 """
+import json as _json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -154,7 +155,12 @@ class CheckmkClient:
             "GET",
             "/domain-types/host/collections/all",
             params={
-                "query": f'{{"op": "=", "left": "name", "right": "{host_name}"}}',
+                # json.dumps statt f-String: ein Anfuehrungszeichen oder
+                # ein Rueckstrich im Namen bleibt Teil des Werts und
+                # veraendert die Abfrage nicht. "_json", weil _request()
+                # einen Parameter namens json hat.
+                "query": _json.dumps({"op": "=", "left": "name",
+                                      "right": host_name}),
                 "columns": ["name", "state", "last_check", "scheduled_downtime_depth"],
             },
         )
