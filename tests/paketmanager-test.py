@@ -1147,6 +1147,32 @@ def _aufraeum_lauf(sim_antwort, laufend=_v118, run_wirft=False,
     return aufrufe, strome, sink
 
 
+# M1 (abschliessende Pruefung): die Faehigkeit fuer den Heartbeat wird je
+# Prozess einmal ermittelt - is_proxmox() startet sonst bei jedem
+# Heartbeat ein dpkg-query.
+_pm_zaehler = []
+_pm_echt, _pkm_echt = agent.is_proxmox, agent.paketmanager
+agent.is_proxmox = lambda: _pm_zaehler.append(1) or False
+agent.paketmanager = lambda: "apt"
+try:
+    if hasattr(agent, "_KERNEL_FAEHIG"):
+        agent._KERNEL_FAEHIG = None
+    _f1 = getattr(agent, "kernel_faehigkeit_gemerkt", lambda: None)()
+    _f2 = getattr(agent, "kernel_faehigkeit_gemerkt", lambda: None)()
+finally:
+    agent.is_proxmox, agent.paketmanager = _pm_echt, _pkm_echt
+check("Faehigkeit fuer den Heartbeat: einmal ermittelt, dann gemerkt",
+      _f1 is True and _f2 is True and len(_pm_zaehler) == 1, (_f1, _f2, len(_pm_zaehler)))
+_quelle_ag = (Path(agent.__file__)).read_text(encoding="utf-8")
+_hb = _quelle_ag[_quelle_ag.find("\ndef main():"):]
+_hb = _hb[:_hb.find("\ndef ", 10)]
+check("Heartbeat nutzt die gemerkte Faehigkeit",
+      "kernel_faehigkeit_gemerkt()" in _hb and "kernel_aufraeumen_moeglich()" not in _hb)
+_en = _quelle_ag[_quelle_ag.find("def enroll"):]
+_en = _en[:_en.find("\ndef ", 10)]
+check("Enroll schickt die Faehigkeit nicht mehr (das Backend verwarf sie)",
+      "kernel_aufraeumen_moeglich" not in _en, _en[:200])
+
 _kauf = getattr(agent, "kernel_aufraeumen", None)
 check("kernel_aufraeumen gibt es", callable(_kauf))
 if callable(_kauf) and hasattr(agent, "kernel_vergleich"):
@@ -1175,6 +1201,45 @@ if callable(_kauf) and hasattr(agent, "kernel_vergleich"):
     check("kein Aufruf enthaelt sh -c",
           not any(c[:2] == ["sh", "-c"] or "sh" == c[0]
                   for c in _auf + _str), _auf + _str)
+
+    # M4 (abschliessende Pruefung): Begleitpakete OHNE Variante derselben
+    # Version gehoeren dazu - Debian 'linux-headers-<ver>-common', Ubuntu
+    # 'linux-headers-<ver>'. Die Simulation prueft sie wie alle anderen.
+    _basis43 = _v43[:-len("-amd64")]
+    _dpkg_c = _DPKG_ZEILEN + (f"linux-headers-{_basis43}-common install ok installed\n"
+                              f"linux-headers-{_v94[:-len('-amd64')]}-common install ok installed\n")
+    _sim_c = _SIM_OK + f"Purg linux-headers-{_basis43}-common [6.12.43-1] []\n"
+    _auf, _str, _sk = _aufraeum_lauf((0, _sim_c), dpkg=_dpkg_c)
+    _purge = [c for c in _str if "purge" in c]
+    _namen = sorted(t for t in (_purge[0] if _purge else []) if t.startswith("linux-"))
+    check("Debian: linux-headers-<ver>-common des alten Kernels wird mit entfernt",
+          f"linux-headers-{_basis43}-common" in _namen, _namen)
+    check("... das -common des behaltenen Kernels nicht",
+          not any("6.12.94" in n for n in _namen), _namen)
+    _ub_alt, _ub_neu = "6.8.0-40-generic", "6.8.0-45-generic"
+    _ub_mitte = "6.8.0-42-generic"
+    _dpkg_u = "\n".join([f"linux-image-{v} install ok installed"
+                         for v in (_ub_alt, _ub_mitte, _ub_neu)]
+                        + ["linux-headers-6.8.0-40 install ok installed",
+                           "linux-headers-6.8.0-40-generic install ok installed"]) + "\n"
+    _sim_u = ("Purg linux-image-6.8.0-40-generic []\n"
+              "Purg linux-headers-6.8.0-40-generic []\nPurg linux-headers-6.8.0-40 []\n")
+    _vgl_echt = _vgl
+
+    def _vgl_ubuntu(a, b):
+        def n(r):
+            return tuple(int(x) for x in re.findall(r"\d+", r.split("-generic")[0]))
+        return (n(a) > n(b)) - (n(a) < n(b))
+
+    _vgl = _vgl_ubuntu
+    try:
+        _auf, _str, _sk = _aufraeum_lauf((0, _sim_u), laufend=_ub_neu, dpkg=_dpkg_u)
+    finally:
+        _vgl = _vgl_echt
+    _purge = [c for c in _str if "purge" in c]
+    _namen = sorted(t for t in (_purge[0] if _purge else []) if t.startswith("linux-"))
+    check("Ubuntu: linux-headers-<ver> ohne Variante wird mit entfernt",
+          "linux-headers-6.8.0-40" in _namen, (_namen, _sk.zeilen))
 
     _SIM_FREMD = (f"Remv linux-image-amd64 [6.12.118-1] []\n"
                   f"Purg linux-image-{_v43} [6.12.43-1] []\n")
@@ -1275,13 +1340,17 @@ _stellen = [d for d in ast.walk(_baum) if isinstance(d, ast.Dict)
                     for k in d.keys)]
 check("zwei Stellen bauen die os_version-Nutzlast", len(_stellen) == 2,
       len(_stellen))
-for _i, _d in enumerate(_stellen):
+# Seit der abschliessenden Pruefung (M2) meldet nur der Heartbeat das Feld,
+# und zwar gemerkt (M1); die Anmeldung verwarf es im Backend ohnehin.
+_werte = []
+for _d in _stellen:
     _schl = {k.value: v for k, v in zip(_d.keys, _d.values)
              if isinstance(k, ast.Constant)}
     _w = _schl.get("kernel_aufraeumen_moeglich")
-    check(f"Nutzlast {_i + 1} enthaelt kernel_aufraeumen_moeglich()",
-          _w is not None and ast.unparse(_w) == "kernel_aufraeumen_moeglich()",
-          ast.unparse(_w) if _w is not None else None)
+    _werte.append(ast.unparse(_w) if _w is not None else None)
+check("genau eine Nutzlast meldet die Faehigkeit, gemerkt",
+      sorted(_werte, key=str) == sorted([None, "kernel_faehigkeit_gemerkt()"], key=str),
+      _werte)
 
 
 # ======================================================================

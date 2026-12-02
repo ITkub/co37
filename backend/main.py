@@ -3802,11 +3802,10 @@ async def agent_pre_reboot(
     # Feldnamen (checkmk_hosts, checkmk_downtime_all), has_downtime_target()
     # und downtime_targets() lesen nur diese, unabhaengig vom Typ.
     #
-    # Hat die erste Quelle kein Ziel, springt eine zweite ein: beim
-    # Bereichslauf der Host selbst, beim Nachschlag (der kein
-    # source_area_id traegt, auch wenn ein Bereichslauf die Kette eroeffnet
-    # hat) der Bereich des Hosts. Sonst liefe ein Neustart ohne Downtime,
-    # obwohl eine Verknuepfung da ist.
+    # Hat der Bereich kein Ziel, springt beim Bereichslauf der Host selbst
+    # ein - sonst liefe ein Neustart ohne Downtime, obwohl eine Verknuepfung
+    # da ist. Ein Nachschlag aus einer Kette, die ein Bereichslauf eroeffnet
+    # hat, traegt dessen source_area_id (scheduling.patch_auftraege_planen).
     dt_source = host
     ersatz = None
     area_id = job.params.get("source_area_id")
@@ -3815,8 +3814,6 @@ async def agent_pre_reboot(
         if area:
             dt_source = area
             ersatz = host
-    elif job.params.get("followup") and host.area_id:
-        ersatz = session.get(Area, host.area_id)
     if (ersatz is not None and not has_downtime_target(dt_source)
             and has_downtime_target(ersatz)):
         dt_source = ersatz

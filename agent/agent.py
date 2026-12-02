@@ -1429,6 +1429,20 @@ def kernel_aufraeumen_moeglich() -> bool:
     return paketmanager() == "apt" and not is_proxmox()
 
 
+# Fuer den Heartbeat je Prozess einmal ermittelt: is_proxmox() startet auf
+# jedem Debian ohne PVE ein dpkg-query, und der Heartbeat laeuft alle paar
+# Sekunden. Ob ein Host Proxmox ist, aendert sich nicht im laufenden
+# Prozess. Das Aufraeumen selbst fragt weiter frisch.
+_KERNEL_FAEHIG: Optional[bool] = None
+
+
+def kernel_faehigkeit_gemerkt() -> bool:
+    global _KERNEL_FAEHIG
+    if _KERNEL_FAEHIG is None:
+        _KERNEL_FAEHIG = kernel_aufraeumen_moeglich()
+    return _KERNEL_FAEHIG
+
+
 _KERNEL_IMAGE = re.compile(r"^linux-image-(\d[\w.+~-]*)$")
 # Das Paket muss aus der Datenbank stammen UND diesem Muster genuegen,
 # bevor sein Name in einen Befehl gelangt.
@@ -1540,9 +1554,16 @@ def kernel_aufraeumen(sink: LogSink) -> None:
         menge = set(installiert)
         pakete = []
         for rel in entfernen:
-            for vorsilbe in _KERNEL_BEGLEITER:
-                name = vorsilbe + rel
-                if name in menge and _KERNEL_PAKET.match(name):
+            # Begleitpakete ohne Variante derselben Version: Debian
+            # 'linux-headers-<ver>-common', Ubuntu 'linux-headers-<ver>'.
+            # Haengt noch ein behaltener Kernel daran, faellt das in der
+            # Simulation als fremdes Entfernen auf, und es wird abgebrochen.
+            basis = rel[:-(len(kernel_variante(rel)) + 1)] if kernel_variante(rel) else ""
+            namen = [vorsilbe + rel for vorsilbe in _KERNEL_BEGLEITER]
+            if basis:
+                namen += [f"linux-headers-{basis}-common", f"linux-headers-{basis}"]
+            for name in namen:
+                if name in menge and _KERNEL_PAKET.match(name) and name not in pakete:
                     pakete.append(name)
         if not pakete:
             sink.write("Kernel aufraeumen: keine passenden Pakete gefunden.")
@@ -2817,7 +2838,6 @@ def enroll() -> bool:
         "os_version": platform.platform(),
         "ip_address": local_ip(),
         "agent_version": own_version(),
-        "kernel_aufraeumen_moeglich": kernel_aufraeumen_moeglich(),
     }
     try:
         res = api("POST", "/api/v1/agent/enroll", payload, timeout=60, auth=False)
@@ -3939,7 +3959,7 @@ def main():
                 "os_version": platform.platform(),
                 "ip_address": local_ip(),
                 "agent_version": own_version(),
-                "kernel_aufraeumen_moeglich": kernel_aufraeumen_moeglich(),
+                "kernel_aufraeumen_moeglich": kernel_faehigkeit_gemerkt(),
                 "reboot_required": bool(
                     set(_hb_reasons := reboot_reasons()) - WEAK_REBOOT_REASONS),
                 "reboot_reasons": _hb_reasons,

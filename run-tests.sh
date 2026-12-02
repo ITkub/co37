@@ -234,7 +234,7 @@ REIHEN=(
   "qr              $PY tests/qr-test.py"
   "schema-drift    $PY tests/schema-drift-test.py"
   "paketmanager    $PY tests/paketmanager-test.py"
-  "checkmk-plugin $PY tests/checkmk-plugin-test.py"
+  "checkmk-plugin  $PY tests/checkmk-plugin-test.py"
   "agent-selfheal  $PY tests/agent-selfheal-test.py"
   "reboot-report   $PY tests/reboot-report-test.py"
   "rollout         $PY tests/rollout-test.py"

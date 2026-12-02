@@ -156,9 +156,9 @@ with TestClient(main.app) as klient:
     host_setzen(hid, area_id=None, checkmk_hosts=[])
 
     print("--- Nachschlag nach einem Bereichslauf ---")
-    # Nachschlaege tragen 'scheduled', aber nie source_area_id - sie
-    # entstehen auch nach einem Bereichslauf. Hat der Bereich ein Ziel,
-    # darf der Nachschlag nicht still ohne Downtime neu starten.
+    # Hat ein Bereichslauf die Kette eroeffnet, traegt der Nachschlag
+    # dessen source_area_id (scheduling.patch_auftraege_planen) - die
+    # Downtime gilt dann wie beim Eroeffner dem Bereich.
     with main.Session(main.engine) as s:
         verknuepft = models.Area(name="Produktion", checkmk_hosts=["cluster-01"],
                                  checkmk_downtime_all=False)
@@ -170,7 +170,7 @@ with TestClient(main.app) as klient:
     main.downtime_targets = ziele_mitschneiden
     QUELLEN.clear()
     try:
-        code, res, jid = freigabe({**GEPLANT, "followup": True})
+        code, res, jid = freigabe({**GEPLANT, "followup": True, "source_area_id": vid})
     finally:
         main.downtime_targets = original_ziele
     check("Nachschlag, Bereich verknuepft, Host nicht: kein Neustart ohne Downtime",
@@ -178,6 +178,42 @@ with TestClient(main.app) as klient:
                                and res.get("downtime_set") is False), (code, res))
     check("Nachschlag: die Downtime gilt der Verknuepfung des Bereichs",
           QUELLEN == ["Area"], QUELLEN)
+
+    print("--- Der Nachschlag erbt den Bereich nur vom Eroeffner ---")
+    import scheduling  # noqa: E402
+
+    class _Meldung:
+        reboot_pending = False
+        reboot_required = False
+
+    def nachschlag_nach(eroeffner_params):
+        with main.Session(main.engine) as s:
+            for j in s.exec(main.select(models.Job).where(
+                    models.Job.host_id == hid,
+                    models.Job.state.in_([models.JobState.pending,
+                                          models.JobState.running]))).all():
+                j.state = models.JobState.done
+                s.add(j)
+            s.add(models.Job(host_id=hid, job_type=models.JobType.patch,
+                             state=models.JobState.done, params=eroeffner_params))
+            h = s.get(models.Host, hid)
+            h.patch_followup_left = 1
+            h.updates_available = 3
+            s.add(h)
+            s.commit()
+            scheduling.patch_auftraege_planen(s, h, _Meldung())
+            s.commit()
+            neu = s.exec(main.select(models.Job).where(
+                models.Job.host_id == hid, models.Job.job_type == models.JobType.patch)
+                .order_by(models.Job.id.desc())).first()
+            return dict(neu.params or {})
+
+    p = nachschlag_nach({"scheduled": True, "source_area_id": vid, "reboot_if_needed": True})
+    check("Kette aus einem Bereichslauf: Nachschlag traegt source_area_id",
+          p.get("followup") is True and p.get("source_area_id") == vid, p)
+    p = nachschlag_nach({"scheduled": True, "reboot_if_needed": True})
+    check("Kette aus dem eigenen Zeitplan: Nachschlag ohne source_area_id",
+          p.get("followup") is True and "source_area_id" not in p, p)
 
     print("--- Bereichslauf, Bereich ohne Ziel, Host verknuepft ---")
     host_setzen(hid, area_id=aid, checkmk_hosts=["web-eigen"])
@@ -193,6 +229,14 @@ with TestClient(main.app) as klient:
     check("dann gilt die Downtime der Verknuepfung des Hosts",
           QUELLEN == ["Host"], QUELLEN)
     host_setzen(hid, area_id=vid, checkmk_hosts=[])
+    # Abschliessende Pruefung I1: eroeffnete der EIGENE Zeitplan des Hosts
+    # die Kette, zaehlt die Verknuepfung des Bereichs nicht - sonst setzte
+    # der Nachschlag eine Downtime (bis hin zu "alle Checkmk-Hosts"), wo
+    # der erste Neustart derselben Kette keine hatte.
+    code, res, jid = freigabe({**GEPLANT, "followup": True})
+    check("Nachschlag aus dem eigenen Zeitplan: Bereich zaehlt nicht, ohne Downtime",
+          code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
+          (code, res))
     host_setzen(hid, area_id=aid)
     code, res, jid = freigabe({**GEPLANT, "followup": True})
     check("Nachschlag, Bereich ebenfalls ohne Verknuepfung: ohne Downtime freigegeben",

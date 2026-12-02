@@ -435,10 +435,23 @@ Downtime** neu gestartet, das Auftragsprotokoll nennt den Grund. Ist eine
 Verknüpfung da, gilt das oben Gesagte. Ein Nachschlag nach einem Bereichslauf
 zählt die Verknüpfung des Bereichs mit.
 
+Ist Checkmk eingerichtet, aber der Zugang nicht lesbar (etwa nach einem
+Wechsel von `CO37_SECRET_KEY`), wird ein Neustart nach Richtlinie abgelehnt
+statt ohne Downtime ausgeführt; das Auftragsprotokoll nennt den Grund.
+
 Der **Neustart-Knopf** in der Übersicht nutzt dieselbe Kette, umgeht aber
-Richtlinie und Wartungsfenster — nicht die Downtime. Ist kein Checkmk-Host
-verknüpft, kommt eine ausdrückliche Warnung, dass das Monitoring Alarm schlagen
-wird.
+Richtlinie und Wartungsfenster — nicht die Downtime. Ist Checkmk angebunden,
+aber kein Checkmk-Host verknüpft, fehlt der Downtime-Haken, und eine
+ausdrückliche Warnung sagt, dass das Monitoring Alarm schlagen wird. Ohne
+Checkmk gibt es weder Haken noch Warnung.
+
+**Alte Kernel aufräumen** (nur Debian und Ubuntu, nicht Proxmox VE): ein
+Schalter je Host im Reiter *Update planen* und einer für alle unter
+*Einstellungen → Agents*. Ist er an, entfernt der Agent nach einem
+erfolgreichen Patchlauf alte Kernel derselben Variante. Es bleiben der
+laufende, jeder neuere und der nächstältere als Rückweg. Vorher simuliert er
+das Entfernen; stünde dabei irgendein anderes Paket auf der Liste, bricht er
+ab und entfernt nichts. Ab Werk ist der Schalter aus.
 
 ---
 
