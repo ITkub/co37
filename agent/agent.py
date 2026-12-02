@@ -368,7 +368,12 @@ def _anfrage(method: str, url: str, **argumente):
     """
     global RUECKFALL_AKTIV
     try:
-        return requests.request(method, url, **argumente)
+        antwort = requests.request(method, url, **argumente)
+        # Traegt das Buendel wieder, ist der Rueckfall vorbei (N8): sonst
+        # meldete ein einzelner TLS-Fehler den Host bis zum Prozessende
+        # als "Laufzeit unvollstaendig".
+        RUECKFALL_AKTIV = False
+        return antwort
     except OSError as exc:
         if not _buendel_defekt(exc):
             raise

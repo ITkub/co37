@@ -1038,6 +1038,20 @@ if hasattr(agent, "RUECKFALL_AKTIV"):
     check("und fliegt unveraendert weiter",
           isinstance(f5, _echte_requests.exceptions.ConnectionError), f5)
 
+    # N8 (Durchsicht 2026-12-02): ein einzelner TLS-Fehler darf den Host
+    # nicht bis zum Prozessende als "Laufzeit unvollstaendig" markieren.
+    # Traegt das Buendel wieder, faellt der Merker zurueck.
+    attrappe = _ReqAttrappe(())
+    agent.requests = attrappe
+    agent.RUECKFALL_AKTIV = True
+    try:
+        agent.api("GET", "/api/v1/ping", auth=False)
+    finally:
+        agent.requests = _echte_requests
+    check("Buendel traegt wieder: Rueckfall-Merker faellt zurueck",
+          agent.RUECKFALL_AKTIV is False and attrappe.aufrufe == 1,
+          (agent.RUECKFALL_AKTIV, attrappe.aufrufe))
+
 # ----------------------------------------------------------------------
 # Der Rueckfall gegen eine ECHTE TLS-Verbindung (C6, 2026-11-29). Die
 # Attrappe oben ersetzt die Sitzung und hat deshalb nie gezeigt, dass der
