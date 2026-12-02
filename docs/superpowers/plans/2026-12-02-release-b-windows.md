@@ -1,7 +1,5 @@
 # Release B Paket 3 (Windows-Installationsweg) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Die 15 Punkte K1-K7 und N1-N8 aus dem Entwurf umsetzen und auf dem Windows-Testhost messen.
 
 **Architecture:** Aenderungen bleiben in ihren Modulen (agent/agent.py, update_watcher.py, backend/main.py, packaging/build_msi.py, tools/msi-inhalt.py, run-tests.sh, README.md). Tests erweitern die vorhandenen Reihen `installationsweg` und `agent-stand`; K7 fasst jede Reihe einmal an.

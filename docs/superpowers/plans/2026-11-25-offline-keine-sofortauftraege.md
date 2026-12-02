@@ -1,7 +1,5 @@
 # Keine Sofort-Auftraege fuer Offline-Hosts - Implementierungsplan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** `POST /api/v1/hosts/{id}/jobs` lehnt Scan und Patch ohne Termin bei einem Host ab, der offline ist; die Oberflaeche meldet uebersprungene Hosts.
 
 **Architecture:** Die lokale Funktion `_online` im Statusbericht (`backend/main.py`, ~Zeile 6968) wird zur Modulfunktion `host_ist_online`; `create_job` nutzt sie. Das Frontend zaehlt bei den Sammelaktionen Erfolge und Ablehnungen.
@@ -76,8 +74,8 @@
 **Files:**
 - Modify: Projektdoku (offene Punkte und passende Betriebsdoku), falls dort Auftragsverhalten beschrieben ist.
 
-- [ ] **Step 1: Verifikation** (superpowers:verification-before-completion): Gesamtlauf, `tests/ki-hinweise-test.py`, `tests/hostnamen-test.py` ausfuehren; Ausgabe belegen.
-- [ ] **Step 2: Code-Review** (superpowers:requesting-code-review) auf den Branch `offline-keine-sofortauftraege`.
+- [ ] **Step 1: Verifikation:** Gesamtlauf, `tests/ki-hinweise-test.py`, `tests/hostnamen-test.py` ausfuehren; Ausgabe belegen.
+- [ ] **Step 2: Code-Review** auf den Branch `offline-keine-sofortauftraege`.
 - [ ] **Step 3: Doku nachziehen:** Verhalten "Sofort-Auftraege nur bei Online-Hosts; eingeplante bis zu 7 Tage" festhalten.
 - [ ] **Step 4: Branch pushen; PR nur auf Mikes Wunsch; Version/Release macht Mike.**
 

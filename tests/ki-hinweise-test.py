@@ -89,6 +89,13 @@ BEGRIFFE = [
     "open" + "ai",
     "ai-gen" + "erated",
     "gpt" + "-",
+    # Seit 0.54.0: eine englische Kopfzeile fuer Werkzeuge und Verweise auf
+    # Werkzeug-Faehigkeiten (Ordnername mit Doppelpunkt und Faehigkeit)
+    # standen in sieben veroeffentlichten Plaenen, und die Reihe sah sie
+    # nicht. Der Ordner unter docs/ hat keinen Doppelpunkt und faellt
+    # nicht darunter.
+    "agen" + "tic",
+    "superpowers" + ":",
 ]
 MUSTER = re.compile("|".join(BEGRIFFE), re.IGNORECASE)
 

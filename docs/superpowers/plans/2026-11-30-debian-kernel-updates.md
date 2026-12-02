@@ -1,7 +1,5 @@
 # Debian: Kernel-Updates anzeigen und installieren — Umsetzungsplan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Scan und Patchlauf auf Debian und Ubuntu nehmen Updates mit, die neue Pakete nachziehen, und der Scan meldet die tatsächlich neue Version.
 
 **Architecture:** `apt_upgrade_verb()` liefert auf Debian/Ubuntu `upgrade --with-new-pkgs`, auf Proxmox weiter `dist-upgrade`; Scan und Patchlauf lesen es von dort. Die Auswertung der `Inst`-Zeilen wird eine eigene Funktion, die beide Zeilenformen kennt.
