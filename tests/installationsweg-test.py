@@ -740,7 +740,7 @@ def repo_kopie(name: str) -> Path:
     """Arbeitskopie fuer einen Bau - der echte Stand wird nie gestempelt."""
     ziel = TMP / name
     shutil.copytree(WURZEL, ziel, ignore=shutil.ignore_patterns(
-        ".git", ".venv", "venv", ".superpowers", "__pycache__", "*.zip",
+        ".git", ".venv", "venv", "__pycache__", "*.zip",
         "*.zip.sig", "state", "data", "cache", "_msi_build"))
     oeffentlich = privat.public_key().public_bytes(
         __import__("cryptography.hazmat.primitives.serialization",
