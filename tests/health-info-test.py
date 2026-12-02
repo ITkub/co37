@@ -252,4 +252,5 @@ check("mit CO37_API_DOCS werden die drei Routen registriert",
 
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

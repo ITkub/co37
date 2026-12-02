@@ -200,4 +200,5 @@ for (const ruf of rufe) {
 }
 
 console.log(`\nFehler: ${fails}`);
+console.log("Reihe vollstaendig");
 process.exit(fails ? 1 : 0);

@@ -1625,4 +1625,5 @@ check("Content-Type steht weiterhin dabei",
 
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

@@ -234,6 +234,7 @@ REIHEN=(
   "qr              $PY tests/qr-test.py"
   "schema-drift    $PY tests/schema-drift-test.py"
   "paketmanager    $PY tests/paketmanager-test.py"
+  "checkmk-plugin  $PY tests/checkmk-plugin-test.py"
   "agent-selfheal  $PY tests/agent-selfheal-test.py"
   "reboot-report   $PY tests/reboot-report-test.py"
   "rollout         $PY tests/rollout-test.py"
@@ -248,6 +249,10 @@ REIHEN=(
   "offline-auftraege $PY tests/offline-auftraege-test.py"
   "area            $PY tests/area-test.py"
   "host-patch      $PY tests/host-patch-test.py"
+  "kernel-aufraeumen $PY tests/kernel-aufraeumen-test.py"
+  "checkmk-anbindung $PY tests/checkmk-anbindung-test.py"
+  "neustart-ohne-checkmk $PY tests/neustart-ohne-checkmk-test.py"
+  "haertung-b      $PY tests/haertung-b-test.py"
   "eingaben        $PY tests/eingaben-test.py"
   "frontend        node tests/frontend-test.js PORT SESSION frontend/index.html"
   "jobstille       $PY tests/jobstille-test.py"
@@ -497,6 +502,16 @@ auswerten() {
 
   n=$(printf '%s\n' "$ausgabe" | grep -cE '^(ok|FEHLER)')
   gesamt=$((gesamt + n))
+
+  # Jede Reihe schreibt als letzte Zeile "Reihe vollstaendig". Fehlt sie,
+  # hat die Reihe ihr Ende nicht erreicht - ein ungefangenes sys.exit(0)
+  # mittendrin ergab sonst Exitcode 0 und ein gruenes Haekchen fuer alles,
+  # was danach nicht mehr lief. Das \r fuer Windows-Pythons unter Git Bash.
+  if [ "$code" -eq 0 ] && ! printf '%s\n' "$ausgabe" | grep -qE '^Reihe vollstaendig'$'\r''?$'; then
+    code=1
+    ausgabe="$ausgabe
+FEHLER Reihe endet ohne die Zeile \"Reihe vollstaendig\" - vorzeitig beendet?"
+  fi
 
   if [ -n "$ms" ] && [ "$ms" -gt 0 ]; then
     zeit_gesamt=$((zeit_gesamt + ms))

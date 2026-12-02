@@ -372,6 +372,46 @@ _spec3 = importlib.util.spec_from_file_location(
 mi = importlib.util.module_from_spec(_spec3)
 _spec3.loader.exec_module(mi)
 
+# N3: --nur-nutzlast loescht keinen fremden Ordner
+_voll = TMP / "nutzlast-voll"
+_voll.mkdir()
+(_voll / "wichtig.txt").write_text("bleibt")
+_r = subprocess.run([sys.executable, str(WURZEL / "packaging" / "build_msi.py"),
+                     "--nur-nutzlast", str(_voll)], capture_output=True, text=True,
+                    timeout=60)
+check("--nur-nutzlast auf einen Ordner mit Inhalt: Abbruch",
+      _r.returncode != 0, (_r.returncode, _r.stdout[-200:], _r.stderr[-200:]))
+check("... und der Inhalt ist noch da", (_voll / "wichtig.txt").exists())
+check("leerer oder neuer Ordner wird angenommen",
+      bm2.nutzlast_ziel_pruefen(TMP / "nutzlast-neu") is None)
+
+# N4: pruefe_msi raeumt sein Arbeitsverzeichnis immer auf
+_mk_echt, _gesehen = mi.tempfile.mkdtemp, []
+
+
+def _mk_merken(*a, **k):
+    pfad = _mk_echt(*a, **k)
+    _gesehen.append(Path(pfad))
+    return pfad
+
+
+_ersatz = {"tabellen_lesen": lambda msi: {"zeilen": {"Property": [["ProductVersion", "0.52.0"]]}},
+           "tabellen_vergleichen": lambda ist, soll, v: [],
+           "_auszug": lambda msi, ziel, prot: (_ for _ in ()).throw(ValueError("msiexec /a scheitert"))}
+_alt = {n: getattr(mi, n) for n in _ersatz}
+mi.tempfile.mkdtemp = _mk_merken
+for n, f in _ersatz.items():
+    setattr(mi, n, f)
+try:
+    _erg = mi.pruefe_msi(TMP / "gibtsnicht.msi", TMP / "a.py", TMP / "k.pub")
+finally:
+    mi.tempfile.mkdtemp = _mk_echt
+    for n, f in _alt.items():
+        setattr(mi, n, f)
+check("pruefe_msi meldet den Fehler", "scheitert" in str(_erg), _erg)
+check("... und hinterlaesst kein Arbeitsverzeichnis",
+      _gesehen and not any(p.exists() for p in _gesehen), _gesehen)
+
 quelle = TMP / "quelle"
 quelle.mkdir()
 agent_py = quelle / "agent.py"
@@ -1072,10 +1112,46 @@ ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
 check("ein Paketordner, der eine Verknuepfung ist, wird abgelehnt",
       not ok and not any((TMP / "w-pkglink" / "woanders").iterdir()), zeilen)
 
+# N6: ohne release_key.pub keine Uebernahme - sonst richtete sich das
+# Backend nach einer ungeprueften Erklaerung, und der Watcher baute kein
+# eigenes MSI mehr.
+root, pkg = watcher_umgebung("ohneschluessel")
+(watcher.BASE / "backend" / "release_key.pub").unlink()
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("ohne release_key.pub: abgelehnt, nichts uebernommen",
+      not ok and not any(pkg.iterdir())
+      and "release_key.pub" in str(zeilen), zeilen)
+
+# K5: ein unerwarteter Fehler bei der Uebernahme bricht nur sie ab
+root, pkg = watcher_umgebung("unerwartet")
+_sha_echt = watcher._sha256_datei
+
+
+def _sha_kaputt(pfad):
+    raise RuntimeError("unerwartet")
+
+
+watcher._sha256_datei = _sha_kaputt
+try:
+    try:
+        zeilen = watcher.signiertes_paket_sicher_uebernehmen(root, pkg)
+        _fehler = None
+    except Exception as exc:  # noqa: BLE001
+        zeilen, _fehler = [], f"{type(exc).__name__}: {exc}"
+finally:
+    watcher._sha256_datei = _sha_echt
+check("unerwarteter Fehler: keine Ausnahme nach aussen, Ablehnung protokolliert",
+      _fehler is None and "unerwartet" in str(zeilen), _fehler or zeilen)
+check("... und nichts halb uebernommen", not any(pkg.iterdir()))
+
 quelle_w = (WURZEL / "update_watcher.py").read_text(encoding="utf-8")
-check("do_update ruft signiertes_paket_uebernehmen() vor build_packages() auf",
-      0 < quelle_w.find("signiertes_paket_uebernehmen(root")
+check("do_update uebernimmt abgesichert, vor build_packages()",
+      0 < quelle_w.find("signiertes_paket_sicher_uebernehmen(root")
       < quelle_w.find("ok, lines = build_packages()", quelle_w.find("def do_update")))
+_nh = quelle_w[quelle_w.find("def signiertes_paket_nachholen"):]
+_nh = _nh[:_nh.find("\ndef ", 10)]
+check("auch das Nachholen beim Start ist abgesichert",
+      "signiertes_paket_sicher_uebernehmen(" in _nh)
 
 for sprache_schluessel in ("pkg.log.signed_msi", "pkg.log.signed_msi_rejected"):
     check(f"Meldung {sprache_schluessel} steht in i18n.js (de und en)",
@@ -1394,6 +1470,87 @@ check("... und der Zustand bleibt sichtbar", (roll() or {}).get("zustand") == "f
       roll())
 _uhr["versatz"] = timedelta(0)
 
+# N7: abgebrochener Pilot zaehlt wie ein gescheiterter
+p5, _ = host_neu()
+q5, _ = host_neu()
+code, _ = sammel([p5, q5])
+auftrag_beenden(p5, "cancelled")
+herzschlag(p5)
+_uhr["versatz"] = timedelta(minutes=30)
+herzschlag(q5)
+check("abgebrochener Pilot: Staffelung endet als gescheitert",
+      (roll() or {}).get("zustand") == "failed" and not jobs_von(q5), roll())
+_uhr["versatz"] = timedelta(0)
+
+# N7: ein Host, der nie wieder kommt, haelt die Staffelung nicht ewig offen
+p6, _ = host_neu()
+q6, _ = host_neu(online=False)
+code, _ = sammel([p6, q6])
+auftrag_beenden(p6)
+herzschlag(p6, SOLL_STAND)
+_uhr["versatz"] = timedelta(minutes=16)
+herzschlag(p6, SOLL_STAND)
+check("Pilot bestaetigt: Rest offen mit dem Host, der offline ist",
+      (roll() or {}).get("zustand") == "rest" and q6 in (roll() or {}).get("offen", []),
+      roll())
+_uhr["versatz"] = timedelta(hours=23)
+herzschlag(p6, SOLL_STAND)
+check("nach 23 Stunden noch offen", (roll() or {}).get("zustand") == "rest", roll())
+_uhr["versatz"] = timedelta(hours=25)
+herzschlag(p6, SOLL_STAND)
+check("nach 24 Stunden faellt er heraus, die Staffelung ist fertig",
+      (roll() or {}).get("zustand") == "done"
+      and q6 in (roll() or {}).get("ausgelassen", []), roll())
+with _Session(main.engine) as s:
+    _aus = s.exec(main.select(main.AuditEntry).where(
+        main.AuditEntry.action == "install.rollout_ausgelassen")).all()
+with _Session(main.engine) as s:
+    _name_q6 = s.get(main.Host, q6).hostname
+check("... und das Pruefprotokoll nennt die ausgelassenen Hosts beim Namen",
+      any(_name_q6 in (e.detail or "") for e in _aus), [e.detail for e in _aus])
+
+# Review M4: null statt Zeitstempel im gespeicherten Stand
+_uhr["versatz"] = timedelta(0)
+p7, _ = host_neu()
+q7, _ = host_neu(online=False)
+code, _ = sammel([p7, q7])
+with _Session(main.engine) as s:
+    _st = _json.loads(main._setting(s, "install_roll"))
+    _st.update({"zustand": "rest", "rest_seit": None, "begin": None, "pilot_seit": None})
+    main.set_setting(s, "install_roll", _json.dumps(_st))
+    s.commit()
+try:
+    herzschlag(p7, SOLL_STAND)
+    _f = None
+except Exception as exc:  # noqa: BLE001
+    _f = exc
+check("null im gespeicherten Stand: kein Fehler, Frist beginnt neu",
+      _f is None and bool((roll() or {}).get("rest_seit")), (_f, roll()))
+
+# Review M5: ein Pilot, der sich nie wieder meldet, haelt nicht ewig auf
+p8, _ = host_neu(online=False)
+q8, _ = host_neu()
+code, _ = sammel([q8, p8])
+with _Session(main.engine) as s:
+    _st = _json.loads(main._setting(s, "install_roll"))
+    _st["pilot"] = p8
+    main.set_setting(s, "install_roll", _json.dumps(_st))
+    s.commit()
+_uhr["versatz"] = timedelta(hours=23)
+herzschlag(q8)
+check("stummer Pilot nach 23 Stunden: noch Pilotphase",
+      (roll() or {}).get("zustand") == "pilot", roll())
+_uhr["versatz"] = timedelta(hours=25)
+herzschlag(q8)
+check("stummer Pilot nach 24 Stunden: Staffelung endet als gescheitert",
+      (roll() or {}).get("zustand") == "failed", roll())
+with _Session(main.engine) as s:
+    _st = s.exec(main.select(main.AuditEntry).where(
+        main.AuditEntry.action == "install.rollout_pilot_stumm")).all()
+check("... mit Eintrag im Pruefprotokoll", bool(_st))
+_uhr["versatz"] = timedelta(0)
+_uhr["versatz"] = timedelta(0)
+
 # Pilot aus den Einstellungen
 p4, _ = host_neu()
 q4, _ = host_neu()
@@ -1529,9 +1686,9 @@ LZ_OK = {"zustand": "ok"}
 ERK = ag.lies_erklaerung_agent(erk_ag)
 
 
-def art(installiert, stand=STAND_OK, laufzeit=LZ_OK):
+def art(installiert, stand=STAND_OK, laufzeit=LZ_OK, agent="0.52.0"):
     try:
-        return ag.install_art(ERK, installiert, stand, laufzeit)
+        return ag.install_art(ERK, installiert, stand, laufzeit, agent)
     except ValueError as exc:
         return f"ValueError:{exc}"
 
@@ -1551,6 +1708,17 @@ check("gleiche Version, Laufzeit unpruefbar: reparatur",
 check("niedrigere Version: abgelehnt", art("0.52.1").startswith("ValueError"),
       art("0.52.1"))
 check("laufzeit.json fehlt (Version unbekannt): upgrade", art(None) == "upgrade")
+# K4: das MSI bringt agent.py in seiner eigenen Fassung mit. Ist der
+# laufende Agent per Selbstaktualisierung schon weiter, waere jede
+# Installation ein Rueckschritt von agent.py.
+check("Paket aelter als der laufende Agent: abgelehnt",
+      art("0.51.7", agent="0.52.3").startswith("ValueError")
+      and "Agent" in art("0.51.7", agent="0.52.3"), art("0.51.7", agent="0.52.3"))
+check("Paket gleich dem laufenden Agenten: nicht abgelehnt",
+      art("0.51.7", agent="0.52.0") == "upgrade")
+check("ohne Angabe gilt AGENT_VERSION",
+      "agent_version: str = AGENT_VERSION" in
+      (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8"))
 
 # Die installierte Paketversion kommt aus laufzeit.json, nicht aus agent.py
 (ag_ordner / "laufzeit.json").write_text(_json.dumps(
@@ -1567,6 +1735,45 @@ check("installierte_paketversion mit Unfug: None",
 check("installierte_paketversion ohne Datei: None",
       ag.installierte_paketversion(ag_ordner) is None)
 
+# K1: massgeblich ist der Uninstall-Eintrag in der Registry
+_ps_alt = ag.powershell
+
+
+def ps_registry(antwort, code=0):
+    skripte = []
+
+    def powershell(script, timeout=3600):
+        skripte.append(script)
+        return code, antwort
+    ag.powershell = powershell
+    return skripte
+
+
+(ag_ordner / "laufzeit.json").write_text(_json.dumps(
+    {"version": "0.51.2", "dateien": {}}), encoding="utf-8")
+_sk = ps_registry('Vorspann\n["0.52.5"]')
+check("Registry nennt 0.52.5: diese Fassung, nicht laufzeit.json",
+      ag.installierte_paketversion(ag_ordner) == "0.52.5",
+      ag.installierte_paketversion(ag_ordner))
+check("... gesucht wird der Eintrag CO-37 Agent in beiden Uninstall-Zweigen",
+      "'CO-37 Agent'" in _sk[0] and "WOW6432Node" in _sk[0], _sk[0][:300])
+ps_registry('[]')
+check("kein Eintrag in der Registry: Rueckfall auf laufzeit.json",
+      ag.installierte_paketversion(ag_ordner) == "0.51.2")
+ps_registry('Zugriff verweigert', code=1)
+check("Registry nicht lesbar: Rueckfall auf laufzeit.json",
+      ag.installierte_paketversion(ag_ordner) == "0.51.2")
+ps_registry('["0.52.4", "0.52.5"]')
+check("zwei Eintraege: die hoehere Fassung",
+      ag.installierte_paketversion(ag_ordner) == "0.52.5")
+check("installierte_msi_fassungen liefert beide",
+      ag.installierte_msi_fassungen() == ["0.52.4", "0.52.5"])
+ps_registry('["../x"]')
+check("Unfug in der Registry: Rueckfall",
+      ag.installierte_paketversion(ag_ordner) == "0.51.2")
+(ag_ordner / "laufzeit.json").unlink()
+ag.powershell = _ps_alt
+
 check("Reparaturhinweis im Agenten empfiehlt kein /fa mehr",
       "msiexec /fa" not in (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8")
       .split("def stand_melden", 1)[1].split("\ndef ", 1)[0])
@@ -1581,10 +1788,16 @@ UP = (r'"C:\Windows\System32\msiexec.exe" /i '
 REP = (r'"C:\Windows\System32\msiexec.exe" /i '
        rf'"{ORDNER_W}\co37-agent-0.52.0.msi" REINSTALL=ALL REINSTALLMODE=a '
        rf'/qn REBOOT=ReallySuppress /L*v "{ORDNER_W}\msiexec.log"')
-check("Upgrade-Zeile ist exakt die feste Zeile",
-      ag.msiexec_befehl("upgrade", "0.52.0") == UP, ag.msiexec_befehl("upgrade", "0.52.0"))
-check("Reparatur-Zeile ist exakt die feste Zeile",
-      ag.msiexec_befehl("reparatur", "0.52.0") == REP)
+# Wie auf einem Windows-Host: _sys32 findet msiexec im Systemverzeichnis.
+_sys32_echt = ag._sys32
+ag._sys32 = lambda name: "C:\\Windows\\System32\\" + name
+try:
+    check("Upgrade-Zeile ist exakt die feste Zeile",
+          ag.msiexec_befehl("upgrade", "0.52.0") == UP, ag.msiexec_befehl("upgrade", "0.52.0"))
+    check("Reparatur-Zeile ist exakt die feste Zeile",
+          ag.msiexec_befehl("reparatur", "0.52.0") == REP)
+finally:
+    ag._sys32 = _sys32_echt
 for z in (UP, REP):
     check("Zeile unter 261 Zeichen, ohne /f und ohne CO37SERVER",
           len(z) < 261 and " /f" not in z and "CO37SERVER" not in z, len(z))
@@ -1625,6 +1838,8 @@ def ps_ersatz(modul, daten):
 
     def powershell(script, timeout=3600):
         aufrufe.append(script)
+        if "Register-ScheduledTask" in script:
+            return 0, "CO37-AUFGABE-OK"
         return 0, "Vorspann\n" + _json.dumps(daten)
 
     modul.powershell = powershell
@@ -1655,9 +1870,23 @@ class _Lauf:
         return 0, "ERFOLGREICH"
 
 
+def ps_mit_aufgabe(modul, acl, antwort="CO37-AUFGABE-OK", code=0):
+    """Rechteabfrage wie ps_ersatz, Anlegen der Aufgabe mit eigener Antwort."""
+    aufrufe = []
+
+    def powershell(script, timeout=3600):
+        aufrufe.append(script)
+        if "Register-ScheduledTask" in script:
+            return code, antwort
+        return 0, "Vorspann\n" + _json.dumps(acl)
+
+    modul.powershell = powershell
+    return aufrufe
+
+
 lauf = _Lauf()
 ag.run = lauf
-ps_ersatz(ag, M2_ACL)
+ps_skripte = ps_mit_aufgabe(ag, M2_ACL)
 ERK_STAND = ag.lies_erklaerung_agent(erk_ag)
 ag.installation_starten(4711, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
 msi_datei = ziel_ag / "co37-agent-0.52.0.msi"
@@ -1668,23 +1897,94 @@ check("Markierung nennt Auftrag und erwarteten Stand",
       marke.get("job_id") == 4711 and marke.get("version") == "0.52.0"
       and marke.get("python") == "3.14.10"
       and marke.get("pakete") == {"certifi": "2026.10.23"}, marke)
-anlegen_cmd = next((c for c in lauf.liste if "/Create" in c), [])
-check("schtasks /Create mit der festen Zeile",
-      anlegen_cmd and anlegen_cmd[anlegen_cmd.index("/TR") + 1] == UP
-      and anlegen_cmd[anlegen_cmd.index("/TN") + 1] == "CO37Installation"
-      and anlegen_cmd[anlegen_cmd.index("/RU") + 1] == "SYSTEM"
-      and "/SD" not in anlegen_cmd, anlegen_cmd)
-check("danach schtasks /Run",
-      any("/Run" in c for c in lauf.liste[lauf.liste.index(anlegen_cmd) + 1:]))
+# N1 (2026-12-02): angelegt per Register-ScheduledTask statt schtasks -
+# schtasks setzt "nur bei Netzbetrieb starten" und "bei Akku beenden"
+# (auf dem Testhost gemessen), ein Laptop auf Akku installierte nie.
+anlegen = next((sk for sk in ps_skripte if "Register-ScheduledTask" in sk), "")
+check("Aufgabe per Register-ScheduledTask, nicht mehr per schtasks /Create",
+      bool(anlegen) and not any("/Create" in c for c in lauf.liste), anlegen[:200])
+check("... startet auch auf Akku und laeuft dort weiter",
+      "-AllowStartIfOnBatteries" in anlegen and "-DontStopIfGoingOnBatteries" in anlegen,
+      anlegen)
+check("... als SYSTEM mit hoechsten Rechten, im Wurzelordner",
+      "'S-1-5-18'" in anlegen and "-RunLevel Highest" in anlegen
+      and "-TaskName 'CO37Installation'" in anlegen and "-TaskPath '\\'" in anlegen,
+      anlegen)
+check("... Programm und Argumente sind die feste Zeile",
+      ag.powershell_text(ag.msiexec_programm()) in anlegen
+      and ag.powershell_text(ag.msiexec_argumente("upgrade", "0.52.0")) in anlegen,
+      anlegen)
+check("... und wird gleich gestartet", "Start-ScheduledTask" in anlegen)
 erk_andere = installpaket.schreibe_erklaerung(
     "co37-agent-0.52.0.msi", "0.52.0", "ef" * 32, "3.14.10", {"idna": "1.0"})
 lauf2 = _Lauf()
 ag.run = lauf2
+ps_skripte2 = ps_mit_aufgabe(ag, M2_ACL)
 ag.installation_starten(9999, "upgrade", MSI_AG, ag.lies_erklaerung_agent(erk_andere),
                         ziel_ag)
 check("Befehlszeile haengt nicht an Auftrag oder Erklaerung",
-      next(c for c in lauf2.liste if "/Create" in c)[-1] == anlegen_cmd[-1]
-      or next(c for c in lauf2.liste if "/Create" in c) == anlegen_cmd)
+      next(sk for sk in ps_skripte2 if "Register-ScheduledTask" in sk) == anlegen)
+
+ps_mit_aufgabe(ag, M2_ACL, antwort="Zugriff verweigert", code=1)
+grund = abgelehnt(ag.installation_starten, 4712, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
+check("Anlegen scheitert: abgelehnt mit Grund, Markierung weg",
+      "Aufgabe" in grund and not (ziel_ag / "auftrag.json").exists(), grund)
+
+# Review I1: ein liegengebliebenes, gesperrtes Altpaket blockiert die
+# naechste Installation nicht
+(ziel_ag / "co37-agent-0.51.9.msi").write_bytes(b"alt")
+_unlink_echt1 = Path.unlink
+
+
+def _alt_gesperrt(self, *a, **k):
+    if self.name == "co37-agent-0.51.9.msi":
+        raise PermissionError(13, "gesperrt")
+    return _unlink_echt1(self, *a, **k)
+
+
+Path.unlink = _alt_gesperrt
+ps_mit_aufgabe(ag, M2_ACL)
+try:
+    _grund = abgelehnt(ag.installation_starten, 4713, "upgrade", MSI_AG, ERK_STAND, ziel_ag)
+finally:
+    Path.unlink = _unlink_echt1
+check("gesperrtes Altpaket: Installation startet trotzdem", not _grund, _grund)
+(ziel_ag / "co37-agent-0.51.9.msi").unlink(missing_ok=True)
+
+# Review M1: auch typografische Hochkommata begrenzen in PowerShell
+for _z in ("\u2018", "\u2019", "\u201a", "\u201b"):
+    _t = ag.powershell_text("a" + _z + "b")
+    check(f"powershell_text verdoppelt U+{ord(_z):04X}", _t == "'a" + _z + _z + "b'", _t)
+
+# Review M2: auf Windows kein nacktes msiexec.exe ueber PATH
+_win_alt, _s32_alt = ag.IS_WINDOWS, ag._sys32
+ag.IS_WINDOWS, ag._sys32 = True, (lambda name: name)
+try:
+    _g = abgelehnt(ag.msiexec_programm)
+finally:
+    ag.IS_WINDOWS, ag._sys32 = _win_alt, _s32_alt
+check("msiexec nicht im Systemverzeichnis: abgelehnt", "msiexec" in _g, _g)
+
+# Review M3: kein zweiter, beim Import eingefrorener Ordnername
+check("INSTALL_ORDNER gibt es nicht mehr", not hasattr(ag, "INSTALL_ORDNER"))
+
+# Hochkommata im Pfad: verdoppelt, nicht roh ins Skript
+check("powershell_text verdoppelt Hochkommata",
+      ag.powershell_text("C:\\a'b") == "'C:\\a''b'", ag.powershell_text("C:\\a'b"))
+
+# N5: keine festen Pfade auf C:
+_pf_alt = os.environ.get("ProgramFiles")
+os.environ["ProgramFiles"] = r"D:\Programme"
+try:
+    check("Installationsordner aus %ProgramFiles%",
+          str(ag.install_ordner()) == r"D:\Programme\CO37\installation",
+          ag.install_ordner())
+finally:
+    if _pf_alt is None:
+        os.environ.pop("ProgramFiles", None)
+    else:
+        os.environ["ProgramFiles"] = _pf_alt
+check("msiexec ueber das Systemverzeichnis", ag.msiexec_programm() == ag._sys32("msiexec.exe"))
 
 ziel_boese = TMP / "installation-boese"
 ziel_boese.mkdir()
@@ -1865,6 +2165,84 @@ check("nach einem Neustart: kein Grund, Marke entfernt",
       ag.install_neustart_grund(ziel_ag) is None
       and not (ziel_ag / "neustart-ausstehend.json").exists())
 
+# K1: nach 0 muss die Registry genau die Fassung des Auftrags nennen
+_ps_alt2 = ag.powershell
+for _antwort, _soll, _text in (('["0.52.0"]', "done", "genau die Auftragsfassung"),
+                               ('["0.51.2"]', "failed", "alte Fassung"),
+                               ('["0.52.0", "0.51.2"]', "failed", "zwei Produkte")):
+    ag.powershell = _ps_alt2
+    neu_starten()
+    aufgabe(ag, "Ready", 0)
+    ps_registry(_antwort)
+    b = ag.installation_abschliessen(ziel_ag) or {}
+    check(f"nach 0, Registry {_text}: {_soll}", b.get("state") == _soll, b)
+ag.powershell = _ps_alt2
+
+# K2: unlesbare Startzeit - die Marke verfaellt nach 7 Tagen
+(ziel_ag / "neustart-ausstehend.json").write_text(_json.dumps({"boot": 1000.0}))
+ag.boot_time = lambda: 0.0
+_m = ziel_ag / "neustart-ausstehend.json"
+_t = time.time() - 6 * 86400
+os.utime(_m, (_t, _t))
+check("Startzeit unlesbar, Marke 6 Tage alt: Grund bleibt",
+      ag.install_neustart_grund(ziel_ag) == "co37_install")
+_t = time.time() - 8 * 86400
+os.utime(_m, (_t, _t))
+check("Startzeit unlesbar, Marke 8 Tage alt: verfallen und entfernt",
+      ag.install_neustart_grund(ziel_ag) is None and not _m.exists())
+ag.boot_time = lambda: 1000.0
+
+# N2: gesperrtes MSI beim Aufraeumen - der Bericht geht trotzdem
+neu_starten()
+aufgabe(ag, "Ready", 0)
+_unlink_echt = Path.unlink
+
+
+def _msi_gesperrt(self, *a, **k):
+    if self.suffix == ".msi":
+        raise PermissionError(13, "Die Datei wird von einem anderen Prozess verwendet")
+    return _unlink_echt(self, *a, **k)
+
+
+Path.unlink = _msi_gesperrt
+try:
+    try:
+        b = ag.installation_abschliessen(ziel_ag) or {}
+        _fehler = None
+    except Exception as exc:  # noqa: BLE001
+        b, _fehler = {}, f"{type(exc).__name__}: {exc}"
+finally:
+    Path.unlink = _unlink_echt
+check("gesperrtes MSI: Bericht wird trotzdem gebildet",
+      _fehler is None and b.get("state") == "done", _fehler or b)
+check("... und die Markierung ist weg (kein zweiter Abschluss)",
+      not (ziel_ag / "auftrag.json").exists())
+
+# N2: Neustartmarke nicht schreibbar - der Bericht geht trotzdem
+neu_starten()
+aufgabe(ag, "Ready", 3010)
+_schreibe_echt = ag._schreibe_ersetzend
+
+
+def _marke_scheitert(pfad, daten):
+    if Path(pfad).name == "neustart-ausstehend.json":
+        raise OSError(28, "Kein Speicherplatz")
+    return _schreibe_echt(pfad, daten)
+
+
+ag._schreibe_ersetzend = _marke_scheitert
+try:
+    try:
+        b = ag.installation_abschliessen(ziel_ag) or {}
+        _fehler = None
+    except Exception as exc:  # noqa: BLE001
+        b, _fehler = {}, f"{type(exc).__name__}: {exc}"
+finally:
+    ag._schreibe_ersetzend = _schreibe_echt
+check("Neustartmarke nicht schreibbar: Bericht done mit Neustart",
+      _fehler is None and b.get("state") == "done" and b.get("reboot_required") is True,
+      _fehler or b)
+
 quelle_a = (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8")
 _hj = quelle_a[quelle_a.find("def handle_job"):]
 _hj = _hj[:_hj.find("\ndef ", 10)]
@@ -1880,4 +2258,5 @@ check("reboot_reasons() nimmt install_neustart_grund() auf",
 print()
 print("Alle Pruefungen bestanden." if not fails
       else f"{fails} Pruefung(en) fehlgeschlagen.")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

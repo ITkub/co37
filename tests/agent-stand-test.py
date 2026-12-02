@@ -133,9 +133,9 @@ SPALTEN = ("hostname, status, agent_token_hash, created_at, tags, "
            "updates_require_reboot, downtime_minutes, checkmk_downtime_all, "
            "auto_reboot, patch_enabled, patch_auto_reboot, "
            "patch_grace_hours, patch_followup_left, sort_order, "
-           "approval_state, last_seen_secure")
+           "approval_state, last_seen_secure, pruefung_fehlgeschlagen")
 WERTE = ("'bestand','ok','h','2026-01-01 00:00:00','[]','[]','[]','[]',NULL,"
-         "0,0,0,0,30,0,0,0,0,4,0,1,'approved',0")
+         "0,0,0,0,30,0,0,0,0,4,0,1,'approved',0,0")
 
 conn = sqlite3.connect(DB2)
 ddl = [r[0] for r in conn.execute(
@@ -1037,6 +1037,20 @@ if hasattr(agent, "RUECKFALL_AKTIV"):
           (a5.aufrufe, agent.RUECKFALL_AKTIV))
     check("und fliegt unveraendert weiter",
           isinstance(f5, _echte_requests.exceptions.ConnectionError), f5)
+
+    # N8 (Durchsicht 2026-12-02): ein einzelner TLS-Fehler darf den Host
+    # nicht bis zum Prozessende als "Laufzeit unvollstaendig" markieren.
+    # Traegt das Buendel wieder, faellt der Merker zurueck.
+    attrappe = _ReqAttrappe(())
+    agent.requests = attrappe
+    agent.RUECKFALL_AKTIV = True
+    try:
+        agent.api("GET", "/api/v1/ping", auth=False)
+    finally:
+        agent.requests = _echte_requests
+    check("Buendel traegt wieder: Rueckfall-Merker faellt zurueck",
+          agent.RUECKFALL_AKTIV is False and attrappe.aufrufe == 1,
+          (agent.RUECKFALL_AKTIV, attrappe.aufrufe))
 
 # ----------------------------------------------------------------------
 # Der Rueckfall gegen eine ECHTE TLS-Verbindung (C6, 2026-11-29). Die
@@ -2059,4 +2073,5 @@ check("die Heartbeat-Antwort traegt ihn",
       (WURZEL / "backend" / "main.py").read_text(encoding="utf-8")))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

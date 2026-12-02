@@ -277,4 +277,5 @@ check("und der Zustand ist 'rest'", zustand()[0] == "rest", zustand()[0])
 
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

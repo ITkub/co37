@@ -152,7 +152,14 @@ const DIALOGE_OFFEN = [];
 global.document = {
   documentElement: { dataset: {} },
   cookie: "",
-  body: { appendChild() {}, removeChild() {}, style: {} },
+  body: { appendChild() {}, removeChild() {}, style: {},
+          classList: {
+            _c: new Set(),
+            add(c) { this._c.add(c); }, remove(c) { this._c.delete(c); },
+            toggle(c, on) { (on === undefined ? !this._c.has(c) : on)
+                              ? this._c.add(c) : this._c.delete(c); },
+            contains(c) { return this._c.has(c); },
+          } },
   addEventListener(typ, fn) { if (typ === "click") CLICK_HANDLER = fn; },
   removeEventListener() {},
   getElementById: el,
@@ -240,12 +247,18 @@ const EXPORTS = "\nreturn { loadAgentsTab, loadCmk, loadCmkForm, copy, fmtSize, 
   + "getEditAreaId: () => EDIT_AREA_ID, getAreas: () => AREAS, renderAreaHead, renderUnit, "
   + "setLastAction: (o) => { LAST_ACTION = o; }, removeArea, t, fmtTime, "
   + "bundledNote, bundledDiffText, laufzeitNote, laufzeitDiffText, "
+  + "loadKernelAufraeumen: typeof loadKernelAufraeumen !== 'undefined' ? loadKernelAufraeumen : null, "
+  + "kernelAufraeumenKlick: typeof kernelAufraeumenKlick !== 'undefined' ? kernelAufraeumenKlick : null, "
+  + "kernelSchalterZeigen: typeof kernelSchalterZeigen !== 'undefined' ? kernelSchalterZeigen : null, "
   + "LAUFZEIT_VON_HAND, sammelAuftraege, "
   + "sammelMeldung: typeof sammelMeldung !== 'undefined' ? sammelMeldung : null, "
   + "scanAll, scanPatchAll, "
   + "installHost: typeof installHost !== 'undefined' ? installHost : null, "
   + "installAll: typeof installAll !== 'undefined' ? installAll : null, "
   + "brauchtPaket: typeof brauchtPaket !== 'undefined' ? brauchtPaket : null, "
+  + "cmkAngebunden: typeof cmkAngebunden !== 'undefined' ? cmkAngebunden : null, "
+  + "checkmkSichtbarkeit: typeof checkmkSichtbarkeit !== 'undefined' ? checkmkSichtbarkeit : null, "
+  + "editHost: typeof editHost !== 'undefined' ? editHost : null, "
   + "setAgentVer: (v) => { AGENT_VER = v; }, setActive: (a) => { ACTIVE = a; } };";
 const wrapped = new Function(script + EXPORTS);
 let api;
@@ -460,6 +473,10 @@ global.setTimeout = origSetTimeout;
   const hosts = await hostsResp.json();
   if (hosts.length) {
     api.setHosts ? api.setHosts(hosts) : null;
+    // Mit angebundenem Checkmk steht immer ein Hinweis da (Ziel oder
+    // fehlende Verknuepfung). Ohne Anbindung bleibt er bewusst leer.
+    const meVorherRb = api.getMe();
+    api.setMe({ ...(meVorherRb || {}), checkmk_angebunden: true });
     try {
       api.rebootHost(hosts[0].id);
       check("Dialog gefuellt", el("rbTitle").textContent.length > 0, el("rbTitle").textContent);
@@ -468,6 +485,7 @@ global.setTimeout = origSetTimeout;
       check("Downtime-Dauer vorbelegt", Number(el("rbDtMin").value) > 0, String(el("rbDtMin").value));
       check("Warnhinweis vorhanden", el("rbWarn").innerHTML.length > 0);
     } catch(e){ check("rebootHost laeuft durch", false, e.message); }
+    api.setMe(meVorherRb);
   } else {
     console.log("      (kein Host vorhanden, uebersprungen)");
   }
@@ -485,6 +503,10 @@ global.setTimeout = origSetTimeout;
     const alle = mk(95004, { checkmk_downtime_all: true });
     const fehlt = mk(95005, { checkmk_hosts: undefined });
     api.setHosts([ohne, einer, mehrere, alle, fehlt]);
+    // Dieser Block beschreibt den Dialog bei angebundenem Checkmk. Ohne
+    // Anbindung gibt es den Haken gar nicht (Block "Checkmk ausblenden").
+    const meVorher = api.getMe();
+    api.setMe({ ...(meVorher || {}), checkmk_angebunden: true });
 
     api.rebootHost(ohne.id);
     check("ohne Checkmk-Verknuepfung: Haken ist nicht gesetzt",
@@ -513,6 +535,7 @@ global.setTimeout = origSetTimeout;
     api.rebootHost(fehlt.id);
     check("fehlendes Feld checkmk_hosts zaehlt als ohne Verknuepfung",
           el("rbDowntime").checked === false);
+    api.setMe(meVorher);
   }
 
   console.log("\n=== Zeitzonen ===");
@@ -2222,6 +2245,21 @@ global.setTimeout = origSetTimeout;
     check("installAll ohne passende Hosts: Meldung, keine Anfrage",
           anfragen === 0 && gemeldet.length === 1 && gemeldet[0].fehler
           && !String(gemeldet[0].text).startsWith("msg."), { anfragen, gemeldet });
+    // Der Sammelknopf in der Kopfleiste erscheint nur, wenn ihn jemand
+    // braucht: Admin und mindestens ein Host mit brauchtPaket().
+    const meAlt = api.getMe();
+    const sammel = () => el("btnInstallAll").style.display;
+    api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+    api.setHosts([win({ bundled_state: "gleich" }), win({ id: 901, os_type: "linux" })]);
+    api.render();
+    check("Sammelknopf verborgen, wenn kein Host ein Paket braucht", sammel() === "none", sammel());
+    api.setHosts([win({ bundled_state: "gleich" }), win({ id: 902, laufzeit_state: "unvollstaendig" })]);
+    api.render();
+    check("Sammelknopf sichtbar, sobald ein Host ein Paket braucht", sammel() !== "none", sammel());
+    api.setMe({ username: "u", is_admin: false, checkmk_angebunden: true });
+    api.render();
+    check("Sammelknopf fuer Nicht-Admins verborgen", sammel() === "none", sammel());
+    api.setMe(meAlt);
     api.setHosts([]);
     for (const sprache of ["de", "en"]) {
       api.setzeSprache(sprache);
@@ -2237,6 +2275,361 @@ global.setTimeout = origSetTimeout;
     check("brauchtPaket() und installAll() sind exportiert", false);
   }
 
+
+  // --- Kernel aufraeumen (Release B) ---------------------------------
+  console.log("=== Kernel aufraeumen: Oberflaeche ===");
+  {
+    check("Host-Dialog traegt Zeile und Schalter",
+          html.indexOf('id="hKernelRow"') >= 0 && html.indexOf('id="hKernel"') >= 0);
+    check("globaler Schalter und Zaehler stehen in den Einstellungen",
+          html.indexOf('id="kaGlobal"') >= 0 && html.indexOf('id="kaZahl"') >= 0);
+    const ka = html.indexOf('id="kaGlobal"');
+    const abschnitte = [...html.slice(0, ka).matchAll(/<div class="section( [^"]*)?">/g)];
+    const letzter = abschnitte.length ? abschnitte[abschnitte.length - 1][0] : "";
+    check("der globale Schalter sitzt in einem admin-only-Abschnitt",
+          /admin-only/.test(letzter), letzter);
+    check("Speichern schickt kernel_aufraeumen mit",
+          /kernel_aufraeumen:\s*hKernel\.checked/.test(appjs));
+    check("beim Oeffnen der Einstellungen wird der Stand geladen",
+          /loadRollout\(\);[^\n]*|loadKernelAufraeumen\(\)/.test(appjs)
+          && appjs.indexOf("loadKernelAufraeumen()") >= 0);
+    check("Hostnamen aus der Markierung gehen durch esc()",
+          !/pruefung_fehlgeschlagen[^\n]*\$\{h\.hostname\}/.test(appjs));
+
+    if (typeof api.kernelSchalterZeigen === "function") {
+      const zeile = el("hKernelRow"), haken = el("hKernel");
+      api.kernelSchalterZeigen({ kernel_aufraeumen_moeglich: true, kernel_aufraeumen: true });
+      check("moeglich === true: Zeile sichtbar, Haken uebernommen",
+            zeile.style.display !== "none" && haken.checked === true, zeile.style.display);
+      for (const wert of [false, null, undefined]) {
+        api.kernelSchalterZeigen({ kernel_aufraeumen_moeglich: wert, kernel_aufraeumen: true });
+        check("moeglich = " + wert + ": Zeile verborgen", zeile.style.display === "none");
+      }
+    } else check("kernelSchalterZeigen ist exportiert", false);
+
+    // Markierung an der Hostzeile
+    const basis = { id: 1, hostname: "web-01", os_type: "linux", approval_state: "approved",
+                    last_seen: new Date().toISOString(), updates_available: 3 };
+    api.setzeSprache("de");
+    const mit = api.renderUnit({ ...basis, pruefung_fehlgeschlagen: true }, 0, true);
+    const ohne = api.renderUnit({ ...basis, pruefung_fehlgeschlagen: false }, 0, true);
+    check("Hostzeile mit fehlgeschlagener Pruefung traegt die Markierung",
+          mit.indexOf("pruefung-fehlt") >= 0 && ohne.indexOf("pruefung-fehlt") < 0);
+    check("Markierung ist beschriftet (kein Schluessel sichtbar)",
+          mit.indexOf("note.") < 0 && mit.indexOf("list.") < 0
+          && mit.indexOf("Prüfung fehlgeschlagen") >= 0);
+
+    // globaler Schalter
+    if (typeof api.loadKernelAufraeumen === "function"
+        && typeof api.kernelAufraeumenKlick === "function") {
+      const altFetch = global.fetch, altConfirm = global.confirm;
+      let stand = { an: false, faehig: 3, eingeschaltet: 1, aus: ["alpha", "beta"], vorgabe: false };
+      const log = [];
+      let getFehlt = false;
+      global.fetch = async (url, opts = {}) => {
+        const m = opts.method || "GET";
+        if (getFehlt && m === "GET" && /kernel-aufraeumen/.test(url)) {
+          log.push("GET (fehlgeschlagen) kernel-aufraeumen");
+          return { ok: false, status: 500, json: async () => ({}), text: async () => "x" };
+        }
+        log.push(m + " " + String(url).replace(/^https?:\/\/[^/]+/, "")
+                 + (opts.body ? " " + opts.body : ""));
+        if (m === "POST" && /kernel-aufraeumen$/.test(url)) {
+          const an = JSON.parse(opts.body).an;
+          stand = an ? { an: true, faehig: 3, eingeschaltet: 3, aus: [], vorgabe: true }
+                     : { an: false, faehig: 3, eingeschaltet: 0, aus: ["alpha","beta","gamma"], vorgabe: false };
+        }
+        const koerper = /kernel-aufraeumen/.test(url) ? stand
+                      : /\/api\/v1\/hosts$/.test(url) ? [] : {};
+        return { ok: true, status: 200, json: async () => koerper, text: async () => "" };
+      };
+      const fragen = [];
+      const posts = () => log.filter(z => /^POST .*kernel-aufraeumen/.test(z));
+      try {
+        await api.loadKernelAufraeumen();
+        check("teilweise an: Haken aus, Zaehler 1 von 3",
+              el("kaGlobal").checked === false && /1.*3/.test(el("kaZahl").textContent),
+              el("kaZahl").textContent);
+        check("Zaehler ist deutsch formuliert",
+              /1 von 3 Hosts/.test(el("kaZahl").textContent), el("kaZahl").textContent);
+
+        // Haken setzen, abgelehnt
+        log.length = 0;
+        global.confirm = (txt) => { fragen.push(txt); return false; };
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("Setzen mit ausgeschalteten Hosts fragt mit Namen",
+              fragen.length === 1 && fragen[0].indexOf("alpha") >= 0
+              && fragen[0].indexOf("beta") >= 0
+              && fragen[0].indexOf("Wenn der Haken für alle gesetzt wird") === 0, fragen[0]);
+        check("abgelehnt: nichts gesendet, Haken zurueck",
+              posts().length === 0 && el("kaGlobal").checked === false, log.join(" | "));
+
+        // Haken setzen, bestaetigt
+        log.length = 0; fragen.length = 0;
+        global.confirm = (txt) => { fragen.push(txt); return true; };
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("bestaetigt: POST {an:true}",
+              posts().length === 1 && /"an":true/.test(posts()[0]), log.join(" | "));
+        check("danach wird die Hostliste neu geladen",
+              log.some(z => /^GET .*\/api\/v1\/hosts$/.test(z)), log.join(" | "));
+        check("alle an: Haken gesetzt, kein 'von' mehr",
+              el("kaGlobal").checked === true && !/von/.test(el("kaZahl").textContent),
+              el("kaZahl").textContent);
+
+        // Der Dialog war lange offen: inzwischen ist ein anderer Host aus.
+        stand = { an: false, faehig: 3, eingeschaltet: 2, aus: ["alpha"], vorgabe: false };
+        await api.loadKernelAufraeumen();
+        stand = { an: false, faehig: 3, eingeschaltet: 2, aus: ["gamma"], vorgabe: false };
+        log.length = 0; fragen.length = 0;
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("Hinweis nennt die frisch geholten Hosts, nicht die vom Oeffnen",
+              fragen.length === 1 && fragen[0].indexOf("gamma") >= 0
+              && fragen[0].indexOf("alpha") < 0, fragen[0]);
+        // Inzwischen sind alle an: keine Rueckfrage, direkt senden.
+        stand = { an: false, faehig: 3, eingeschaltet: 3, aus: [], vorgabe: false };
+        await api.loadKernelAufraeumen();
+        stand = { an: false, faehig: 3, eingeschaltet: 3, aus: [], vorgabe: false };
+        log.length = 0; fragen.length = 0;
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        check("frisch keine ausgeschalteten Hosts: ohne Rueckfrage POST",
+              fragen.length === 0 && posts().length === 1, log.join(" | "));
+        // Frisches GET scheitert: Haken zurueck, nichts senden.
+        log.length = 0; fragen.length = 0;
+        getFehlt = true;
+        el("kaGlobal").checked = true;
+        await api.kernelAufraeumenKlick();
+        getFehlt = false;
+        check("frisches GET scheitert: Haken zurueck, nichts gesendet",
+              el("kaGlobal").checked === false && posts().length === 0
+              && fragen.length === 0, log.join(" | "));
+        await api.loadKernelAufraeumen();
+
+        // Entfernen ohne Rueckfrage
+        log.length = 0; fragen.length = 0;
+        el("kaGlobal").checked = false;
+        await api.kernelAufraeumenKlick();
+        check("Entfernen fragt nicht und sendet POST {an:false}",
+              fragen.length === 0 && posts().length === 1 && /"an":false/.test(posts()[0]),
+              log.join(" | "));
+        check("Hostliste wird auch danach neu geladen",
+              log.some(z => /^GET .*\/api\/v1\/hosts$/.test(z)));
+      } finally {
+        global.fetch = altFetch; global.confirm = altConfirm;
+      }
+    } else check("loadKernelAufraeumen und kernelAufraeumenKlick sind exportiert", false);
+
+    for (const sprache of ["de", "en"]) {
+      api.setzeSprache(sprache);
+      for (const k of ["host.kernel_aufraeumen", "host.kernel_aufraeumen_hint",
+                       "settings.kernel.title", "settings.kernel.label",
+                       "settings.kernel.hint", "settings.kernel.zahl",
+                       "ask.kernel_alle", "note.pruefung_fehlt", "note.pruefung_fehlt_hint"]) {
+        const text = api.t(k, { anzahl: 1, von: 3, hosts: "x" });
+        check(`${k} (${sprache}) ist uebersetzt`, text && text !== k, text);
+      }
+    }
+    api.setzeSprache("de");
+  }
+
+
+  // --- Checkmk ausblenden (Release B) --------------------------------
+  console.log("=== Checkmk ausblenden ===");
+  {
+    // Das oeffnende Tag des Elements mit dieser id bzw. diesem Merkmal
+    const tag = (merkmal) => {
+      const i = html.indexOf(merkmal);
+      if (i < 0) return "";
+      return html.slice(html.lastIndexOf("<", i), html.indexOf(">", i) + 1);
+    };
+    for (const [name, merkmal] of [
+      ["Host-Reiter Checkmk", 'data-htab="htCmk"'],
+      ["Host-Reiter Downtime", 'data-htab="htDt"'],
+      ["Neustart: Zeile mit Downtime-Haken", 'id="rbDtRow"'],
+      ["Neustart: Downtime-Minuten", 'id="rbDtMinRow"'],
+      ["Zeitplan: Downtime-Zeile", 'id="plDtRow"'],
+    ]) check(name + " traegt nur-cmk", /class="[^"]*\bnur-cmk\b/.test(tag(merkmal)), tag(merkmal));
+    const aCmk = html.indexOf('id="aCmkSearch"');
+    const abschnitte = [...html.slice(0, aCmk).matchAll(/<div class="section( [^"]*)?">/g)];
+    const bereichAbschnitt = abschnitte.length ? abschnitte[abschnitte.length - 1][0] : "";
+    check("Bereich: Checkmk-Abschnitt traegt nur-cmk", /nur-cmk/.test(bereichAbschnitt), bereichAbschnitt);
+    check("Einstellungen: Reiter Checkmk bleibt immer sichtbar",
+          !/nur-cmk/.test(tag('data-tab="tabCmk"')), tag('data-tab="tabCmk"'));
+    check("CSS blendet nur-cmk unter ohne-cmk aus",
+          /\.ohne-cmk \.nur-cmk\s*\{\s*display:\s*none/.test(html));
+    const raster = html.match(/\.ohne-cmk \.rack-head,\s*\.ohne-cmk \.unit\s*\{[^}]*grid-template-columns:([^;]*);/);
+    check("Hostliste ohne Checkmk: Raster mit sieben Spalten",
+          raster && raster[1].trim().split(/\s+(?![^(]*\))/).length === 7, raster && raster[1]);
+    check("Hostliste ohne Checkmk: Checkmk-Zelle ausgeblendet",
+          /\.ohne-cmk \.rack-head>\.cmk,\s*\.ohne-cmk \.unit>\.cmk\s*\{\s*display:\s*none/.test(html));
+    api.setzeSprache("de");
+    api.renderRackHead();
+    check("Kopfzelle der Checkmk-Spalte traegt die Klasse cmk",
+          /<div class="cmk">Checkmk<\/div>/.test(el("rackHead").innerHTML), el("rackHead").innerHTML);
+
+    if (typeof api.checkmkSichtbarkeit === "function" && typeof api.cmkAngebunden === "function") {
+      api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: false });
+      api.checkmkSichtbarkeit();
+      check("ohne Checkmk: body traegt ohne-cmk",
+            document.body.classList.contains("ohne-cmk") && api.cmkAngebunden() === false);
+      api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+      api.checkmkSichtbarkeit();
+      check("mit Checkmk: body ohne ohne-cmk",
+            !document.body.classList.contains("ohne-cmk") && api.cmkAngebunden() === true);
+    } else check("cmkAngebunden und checkmkSichtbarkeit sind exportiert", false);
+
+    // Auftraege mitschneiden
+    const altFetch = global.fetch, altConfirm = global.confirm;
+    const auftraege = [];
+    let meAntwort = { username: "admin", is_admin: true, checkmk_angebunden: false };
+    let meAbrufe = 0;
+    global.fetch = async (url, opts = {}) => {
+      const pfad = String(url).replace(/^https?:\/\/[^/]+/, "");
+      if ((opts.method || "GET") === "POST" && /\/jobs$/.test(pfad))
+        auftraege.push(JSON.parse(opts.body));
+      let koerper = {};
+      if (/\/api\/v1\/me$/.test(pfad)) { meAbrufe++; koerper = meAntwort; }
+      else if (/\/api\/v1\/(hosts|areas|jobs)/.test(pfad)) koerper = [];
+      return { ok: true, status: 200, json: async () => koerper, text: async () => "" };
+    };
+    global.confirm = () => true;
+    const verknuepft = { id: 41, hostname: "web-41", os_type: "linux", approval_state: "approved",
+                         last_seen: new Date().toISOString(), downtime_minutes: 30,
+                         checkmk_hosts: ["web-41"], checkmk_downtime_all: false };
+    const frei = { ...verknuepft, id: 42, hostname: "web-42", checkmk_hosts: [] };
+    try {
+      api.setHosts([verknuepft, frei]);
+      // Nach jedem Auftrag laedt die Oberflaeche die Hostliste neu - die
+      // Attrappe liefert dort eine leere Liste. Also vor jedem Schritt setzen.
+      const neustart = async (host, angebunden) => {
+        api.setHosts([verknuepft, frei]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: angebunden });
+        api.rebootHost(host.id);
+        auftraege.length = 0;
+        await el("rbGo").onclick();
+        return auftraege[0] || {};
+      };
+      let a = await neustart(verknuepft, false);
+      check("Neustart ohne Checkmk: Haken aus, Hinweis leer",
+            el("rbDowntime").checked === false && el("rbWarn").innerHTML === "", el("rbWarn").innerHTML);
+      check("Neustart ohne Checkmk: Auftrag ohne Downtime", a.set_downtime === false, JSON.stringify(a));
+      a = await neustart(frei, true);
+      check("Neustart, Host nicht verknuepft: Zeile verborgen, Haken aus",
+            el("rbDtRow").style.display === "none" && el("rbDowntime").checked === false);
+      check("Neustart, Host nicht verknuepft: Hinweis auf fehlende Verknuepfung",
+            el("rbWarn").innerHTML.indexOf(api.t("reboot.no_link")) >= 0, el("rbWarn").innerHTML);
+      check("Neustart, Host nicht verknuepft: Auftrag ohne Downtime", a.set_downtime === false);
+      a = await neustart(verknuepft, true);
+      check("Neustart, verknuepft: Zeile sichtbar, Haken an",
+            el("rbDtRow").style.display !== "none" && el("rbDowntime").checked === true);
+      check("Neustart, verknuepft: Auftrag mit Downtime", a.set_downtime === true);
+
+      if (typeof api.editHost === "function") {
+        const plane = async (host, angebunden) => {
+          api.setHosts([verknuepft, frei]);
+          api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: angebunden });
+          api.editHost(host.id);
+          el("plWhen").value = "2099-01-01T03:00";
+          auftraege.length = 0;
+          await el("plSet").onclick();
+          return auftraege[0] || {};
+        };
+        a = await plane(verknuepft, false);
+        check("Zeitplan ohne Checkmk: Haken aus, Hinweis leer",
+              el("plDowntime").checked === false && el("plHint").innerHTML === "", el("plHint").innerHTML);
+        check("Zeitplan ohne Checkmk: Auftrag ohne Downtime", a.set_downtime === false, JSON.stringify(a));
+        a = await plane(frei, true);
+        check("Zeitplan, Host nicht verknuepft: Zeile verborgen, Auftrag ohne Downtime",
+              el("plDtRow").style.display === "none" && a.set_downtime === false, JSON.stringify(a));
+        a = await plane(verknuepft, true);
+        check("Zeitplan, verknuepft: Zeile sichtbar, Auftrag mit Downtime",
+              el("plDtRow").style.display !== "none" && a.set_downtime === true, JSON.stringify(a));
+        // Hinweis im Reiter "Update planen": geplanter Patch startet ohne
+        // Checkmk-Ziel ohne Downtime neu (Task 3).
+        api.setHosts([verknuepft, frei]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: false });
+        api.editHost(frei.id);
+        check("Update planen ohne Checkmk: kein Checkmk-Hinweis",
+              el("upRebootHint").innerHTML.indexOf("Checkmk") < 0, el("upRebootHint").innerHTML);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+        api.editHost(frei.id);
+        check("Update planen, Host nicht verknuepft: Hinweis auf Neustart ohne Downtime",
+              el("upRebootHint").innerHTML.indexOf(api.t("plan.reboot_no_link_hint")) >= 0,
+              el("upRebootHint").innerHTML);
+        // Wartungsfenster-Hinweis: der Umbruch davor kommt aus dem Code,
+        // nur wenn etwas davor steht - nicht aus der Uebersetzung.
+        const mitFenster = { ...verknuepft, maintenance_window: "SAT 02:00-05:00" };
+        api.setHosts([mitFenster]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: false });
+        api.editHost(mitFenster.id);
+        check("Fensterhinweis allein: kein fuehrender Umbruch",
+              !/^<br>/.test(el("upRebootHint").innerHTML)
+              && el("upRebootHint").innerHTML.indexOf("SAT 02:00-05:00") >= 0,
+              el("upRebootHint").innerHTML);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+        api.editHost(mitFenster.id);
+        check("Downtime- und Fensterhinweis durch einen Umbruch getrennt",
+              /<br>/.test(el("upRebootHint").innerHTML), el("upRebootHint").innerHTML);
+      } else check("editHost ist exportiert", false);
+
+      for (const sprache of ["de", "en"]) {
+        api.setzeSprache(sprache);
+        check(`plan.reboot_window_hint (${sprache}) beginnt nicht mit einem Umbruch`,
+              !/^<br>/.test(api.t("plan.reboot_window_hint", { fenster: "x" })));
+        const text = api.t("plan.reboot_no_link_hint");
+        check(`plan.reboot_no_link_hint (${sprache}) sagt nicht mehr, dass der Neustart unterbleibt`,
+              !/unterbleibt|does not happen/.test(text), text);
+      }
+      api.setzeSprache("de");
+
+      // Sammel-Neustart eines Bereichs
+      api.setAreas([{ id: 7, name: "B7", downtime_minutes: 30, checkmk_hosts: ["x"] }]);
+      for (const angebunden of [false, true]) {
+        api.setHosts([{ ...verknuepft, area_id: 7, reboot_required: true }]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: angebunden });
+        auftraege.length = 0;
+        await api.rebootArea(7);
+        check(`Bereichs-Neustart ${angebunden ? "mit" : "ohne"} Checkmk: set_downtime ${angebunden}`,
+              auftraege.length === 1 && auftraege[0].set_downtime === angebunden,
+              JSON.stringify(auftraege));
+      }
+
+      // Trennen in den Einstellungen
+      const meldungen = [];
+      const altAppend = document.body.appendChild;
+      document.body.appendChild = (e) => { meldungen.push(e.textContent); };
+      try {
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+        document.body.classList.remove("ohne-cmk");
+        meAntwort = { username: "admin", is_admin: true, checkmk_angebunden: false };
+        meAbrufe = 0;
+        el("cUrl").value = "  ";
+        await el("cSave").onclick();
+        check("Trennen meldet 'getrennt', nicht 'verbunden'",
+              meldungen.includes(api.t("msg.cmk_disconnected"))
+              && !meldungen.includes(api.t("msg.cmk_connected")), meldungen.join(" | "));
+        check("nach dem Speichern wird /me neu gelesen und ausgeblendet",
+              meAbrufe >= 1 && document.body.classList.contains("ohne-cmk"), meAbrufe);
+      } finally {
+        document.body.appendChild = altAppend;
+      }
+    } finally {
+      global.fetch = altFetch; global.confirm = altConfirm;
+    }
+
+    for (const sprache of ["de", "en"]) {
+      api.setzeSprache(sprache);
+      const text = api.t("msg.cmk_disconnected");
+      check(`msg.cmk_disconnected (${sprache}) ist uebersetzt`,
+            text && text !== "msg.cmk_disconnected", text);
+    }
+    api.setzeSprache("de");
+  }
+
   console.log(`\nFehler: ${fails}`);
+  console.log("Reihe vollstaendig");
   process.exit(fails ? 1 : 0);
 })();

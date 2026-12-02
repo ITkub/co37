@@ -361,4 +361,5 @@ check("gemeinsame Pakete stehen in derselben Fassung", not _ungleich,
       "; ".join(_ungleich))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

@@ -894,9 +894,15 @@ _apt_echt = (agent.is_proxmox, agent.paketmanager, agent.run,
 _apt_aufrufe = []
 
 
+def _ist_sim(cmd):
+    """Ist das die Simulation 'apt-get -s ... <verb>' (Liste oder Shell)?"""
+    text = " ".join(cmd)
+    return "apt-get -s" in text or ("apt-get" in cmd and "-s" in cmd)
+
+
 def _apt_run(cmd, timeout=None, **kw):
     _apt_aufrufe.append(list(cmd))
-    if cmd[:2] == ["sh", "-c"]:
+    if _ist_sim(cmd):
         return 0, APT_NEU + "\n" + APT_UPG + "\n"
     return 0, ""
 
@@ -921,7 +927,7 @@ def _apt_lauf(proxmox):
     finally:
         (agent.is_proxmox, agent.paketmanager, agent.run,
          agent.run_streaming) = _apt_echt
-    sim = [c[2] for c in _apt_aufrufe if c[:2] == ["sh", "-c"]]
+    sim = [" ".join(c) for c in _apt_aufrufe if _ist_sim(c)]
     inst = [c[2] for c in _gestreamt
             if c[:2] == ["sh", "-c"] and "apt-get -y" in c[2]]
     return verb, scan, sim, inst
@@ -958,5 +964,443 @@ check("Proxmox: Scan und Patchlauf mit dist-upgrade",
 check("Proxmox: kein --with-new-pkgs",
       not any("--with-new-pkgs" in c for c in _sim + _inst), _sim + _inst)
 
+# ======================================================================
+# apt: Scan ohne Pipe, Fehler statt "0 Updates"
+# ======================================================================
+print()
+print("--- apt: Scan ohne Pipe ---")
+
+
+_scan_log = []
+
+
+def _scan_mit(sim_antwort, update_code=0):
+    """scan_linux() auf einer apt-Anlage; gibt (Ergebnis|Ausnahme, Aufrufe)."""
+    aufrufe = []
+
+    def _r(cmd, timeout=None, **kw):
+        aufrufe.append(list(cmd))
+        if _ist_sim(cmd):
+            return sim_antwort
+        if cmd[:2] == ["apt-get", "update"]:
+            return update_code, "E: Fehler 401"
+        return 0, ""
+
+    echt = (agent.is_proxmox, agent.paketmanager, agent.run, agent.log)
+    agent.is_proxmox = lambda: False
+    agent.paketmanager = lambda: "apt"
+    agent.run = _r
+    agent.log = lambda msg, err=False: _scan_log.append(msg)
+    try:
+        try:
+            erg = agent.scan_linux()
+        except Exception as exc:  # noqa: BLE001
+            erg = exc
+    finally:
+        agent.is_proxmox, agent.paketmanager, agent.run, agent.log = echt
+    return erg, aufrufe
+
+
+_erg, _auf = _scan_mit((100, "E: Unmet dependencies.\nE: Try 'apt --fix-broken'"))
+check("Simulation mit Code 100: RuntimeError",
+      isinstance(_erg, RuntimeError), repr(_erg))
+check("Meldung nennt den Code und die Ausgabe",
+      isinstance(_erg, RuntimeError) and "Code 100" in str(_erg)
+      and "Unmet dependencies" in str(_erg)
+      and str(_erg).startswith("apt-Simulation fehlgeschlagen"), repr(_erg))
+
+_erg, _auf = _scan_mit((0, APT_UPG + "\n"))
+check("Simulation mit Code 0: ein Update",
+      isinstance(_erg, list) and len(_erg) == 1
+      and _erg[0]["id"] == "linux-image-amd64", repr(_erg))
+_simc = [c for c in _auf if _ist_sim(c)]
+check("Simulation ist eine Liste, keine Shell, keine Pipe",
+      len(_simc) == 1 and _simc[0][0] == "apt-get" and "sh" not in _simc[0]
+      and "-c" not in _simc[0] and not any("|" in t for t in _simc[0]),
+      _simc)
+check("Simulation traegt Verb und NoLocking als eigene Argumente",
+      len(_simc) == 1 and "Debug::NoLocking=true" in _simc[0]
+      and "--with-new-pkgs" in _simc[0] and "upgrade" in _simc[0], _simc)
+
+_erg, _auf = _scan_mit((0, APT_UPG + "\n"), update_code=100)
+check("apt-get update mit Code 100: kein Fehler, Scan laeuft weiter",
+      isinstance(_erg, list) and len(_erg) == 1, repr(_erg))
+check("apt-get update mit Code 100: Warnung im Protokoll",
+      any("Code 100" in z for z in _scan_log), _scan_log)
+
+
+# ======================================================================
+# Kernel aufraeumen
+# ======================================================================
+print()
+print("--- Kernel aufraeumen ---")
+
+
+def _vgl(a, b):
+    """Attrappe fuer dpkg --compare-versions: Zahlengruppen als Tupel."""
+    ka = tuple(int(x) for x in re.findall(r"\d+", a))
+    kb = tuple(int(x) for x in re.findall(r"\d+", b))
+    return (ka > kb) - (ka < kb)
+
+
+_v43 = "6.12.43+deb13-amd64"
+_v94 = "6.12.94+deb13-amd64"
+_v118 = "6.12.118+deb13-amd64"
+_pk = [f"linux-image-{v}" for v in (_v43, _v94, _v118)]
+
+_var = getattr(agent, "kernel_variante", None)
+check("kernel_variante gibt es", callable(_var))
+if callable(_var):
+    for _rel, _soll in (("6.12.118+deb13-amd64", "amd64"),
+                        ("6.8.0-40-generic", "generic"),
+                        ("6.8.0-40-lowlatency", "lowlatency"),
+                        ("6.1.0-30-cloud-amd64", "cloud-amd64")):
+        check(f"Variante von {_rel}", _var(_rel) == _soll, _var(_rel))
+
+_plan = getattr(agent, "kernel_aufraeum_plan", None)
+check("kernel_aufraeum_plan gibt es", callable(_plan))
+if callable(_plan):
+    def _p(pakete, laufend):
+        b, e = _plan(pakete, laufend, _vgl)
+        return set(b), set(e)
+
+    _b, _e = _p(_pk, _v118)
+    check("laufend neuester: behalten {118, 94}, entfernen {43}",
+          _b == {_v118, _v94} and _e == {_v43}, (_b, _e))
+    _b, _e = _p(_pk, _v94)
+    check("118 wartet auf Neustart: alles bleibt",
+          _b == {_v118, _v94, _v43} and _e == set(), (_b, _e))
+    _b, _e = _p(_pk, _v43)
+    check("laufend aeltester: alles bleibt",
+          _b == {_v118, _v94, _v43} and _e == set(), (_b, _e))
+    _b, _e = _p([_pk[2]], _v118)
+    check("nur ein Kernel: nichts zu entfernen",
+          _b == {_v118} and _e == set(), (_b, _e))
+    _b, _e = _p(_pk + ["linux-image-6.8.0-40-lowlatency",
+                       "linux-image-6.8.0-31-lowlatency"], _v118)
+    check("fremde Variante lowlatency steht in keiner Liste",
+          not any("lowlatency" in x for x in _b | _e)
+          and _e == {_v43}, (_b, _e))
+    _b, _e = _p(_pk + ["linux-image-amd64", "linux-image-generic",
+                       "linux-image-6.12.43+deb13-amd64-dbg",
+                       "linux-image-6.12.118+deb13-amd64-dbg",
+                       "linux-headers-6.12.43+deb13-amd64"], _v118)
+    check("Metapakete und -dbg tauchen nie auf",
+          _b == {_v118, _v94} and _e == {_v43}, (_b, _e))
+    _b, _e = _p(_pk, "6.12.7+deb13-amd64")
+    check("laufender Kernel nicht installiert: nichts entfernen",
+          _e == set(), (_b, _e))
+    _b, _e = _p(_pk + ["linux-image-6.8.0-40-generic"], "6.8.0-40-generic")
+    check("Ubuntu-Form: einziger generic-Kernel bleibt, amd64 unberuehrt",
+          _e == set(), (_b, _e))
+
+
+_ENV_ECHT = (agent.run, agent.run_streaming, agent.paketmanager,
+             agent.is_proxmox, os.uname)
+_DPKG_ZEILEN = "\n".join(
+    [f"linux-image-{v} install ok installed" for v in (_v43, _v94, _v118)]
+    + ["linux-image-amd64 install ok installed",
+       f"linux-headers-{_v43} install ok installed",
+       f"linux-headers-{_v94} install ok installed",
+       f"linux-modules-extra-{_v43} deinstall ok config-files"]) + "\n"
+
+
+class _FakeUname:
+    def __init__(self, release):
+        self.release = release
+
+
+def _aufraeum_lauf(sim_antwort, laufend=_v118, run_wirft=False,
+                   dpkg=_DPKG_ZEILEN, purge_code=0, vgl_code=None):
+    """kernel_aufraeumen() mit Attrappen; gibt (Aufrufe, Streams, Sink)."""
+    aufrufe, strome, sink = [], [], _Sink()
+
+    def _r(cmd, timeout=None, **kw):
+        aufrufe.append(list(cmd))
+        if run_wirft:
+            raise OSError("Platte weg")
+        if cmd[0] == "dpkg-query":
+            return 0, dpkg
+        if cmd[:2] == ["dpkg", "--compare-versions"]:
+            return vgl_code, "Zeitueberschreitung"
+        if _ist_sim(cmd):
+            return sim_antwort
+        return 0, ""
+
+    def _s(cmd, sink_, timeout=7200, progress_prefix=None):
+        strome.append(list(cmd))
+        return purge_code
+
+    agent.run, agent.run_streaming = _r, _s
+    agent.paketmanager = lambda: "apt"
+    agent.is_proxmox = lambda: False
+    os.uname = lambda: _FakeUname(laufend)
+    agent_vgl = agent.kernel_vergleich
+    if vgl_code is None:
+        agent.kernel_vergleich = _vgl
+    try:
+        agent.kernel_aufraeumen(sink)
+    finally:
+        (agent.run, agent.run_streaming, agent.paketmanager,
+         agent.is_proxmox, os.uname) = _ENV_ECHT
+        agent.kernel_vergleich = agent_vgl
+    return aufrufe, strome, sink
+
+
+# M1 (abschliessende Pruefung): die Faehigkeit fuer den Heartbeat wird je
+# Prozess einmal ermittelt - is_proxmox() startet sonst bei jedem
+# Heartbeat ein dpkg-query.
+_pm_zaehler = []
+_pm_echt, _pkm_echt = agent.is_proxmox, agent.paketmanager
+agent.is_proxmox = lambda: _pm_zaehler.append(1) or False
+agent.paketmanager = lambda: "apt"
+try:
+    if hasattr(agent, "_KERNEL_FAEHIG"):
+        agent._KERNEL_FAEHIG = None
+    _f1 = getattr(agent, "kernel_faehigkeit_gemerkt", lambda: None)()
+    _f2 = getattr(agent, "kernel_faehigkeit_gemerkt", lambda: None)()
+finally:
+    agent.is_proxmox, agent.paketmanager = _pm_echt, _pkm_echt
+check("Faehigkeit fuer den Heartbeat: einmal ermittelt, dann gemerkt",
+      _f1 is True and _f2 is True and len(_pm_zaehler) == 1, (_f1, _f2, len(_pm_zaehler)))
+_quelle_ag = (Path(agent.__file__)).read_text(encoding="utf-8")
+_hb = _quelle_ag[_quelle_ag.find("\ndef main():"):]
+_hb = _hb[:_hb.find("\ndef ", 10)]
+check("Heartbeat nutzt die gemerkte Faehigkeit",
+      "kernel_faehigkeit_gemerkt()" in _hb and "kernel_aufraeumen_moeglich()" not in _hb)
+_en = _quelle_ag[_quelle_ag.find("def enroll"):]
+_en = _en[:_en.find("\ndef ", 10)]
+check("Enroll schickt die Faehigkeit nicht mehr (das Backend verwarf sie)",
+      "kernel_aufraeumen_moeglich" not in _en, _en[:200])
+
+_kauf = getattr(agent, "kernel_aufraeumen", None)
+check("kernel_aufraeumen gibt es", callable(_kauf))
+if callable(_kauf) and hasattr(agent, "kernel_vergleich"):
+    _SIM_OK = (f"Purg linux-image-{_v43} [6.12.43-1] []\n"
+               f"Purg linux-headers-{_v43} [6.12.43-1] []\n")
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK))
+    _purge = [c for c in _str if "purge" in c]
+    check("Simulation ok: genau ein 'apt-get -y purge'",
+          len(_purge) == 1 and "apt-get" in _purge[0]
+          and "-y" in _purge[0], _str)
+    _namen = sorted(t for t in (_purge[0] if _purge else [])
+                    if t.startswith("linux-"))
+    check("Liste: Image + vorhandenes Begleitpaket, sonst nichts",
+          _namen == sorted([f"linux-image-{_v43}",
+                            f"linux-headers-{_v43}"]), _namen)
+    check("nicht installiertes Paket (deinstall) fehlt in der Liste",
+          f"linux-modules-extra-{_v43}" not in _namen)
+    _simc = [c for c in _auf if _ist_sim(c)]
+    check("Simulation lief vor dem Purge, mit Namen aus der Liste",
+          len(_simc) == 1 and "purge" in _simc[0]
+          and f"linux-image-{_v43}" in _simc[0], _simc)
+    check("Protokoll nennt entfernten und behaltene Kernel",
+          any(_v43 in z for z in _sk.zeilen)
+          and any(_v118 in z for z in _sk.zeilen)
+          and any(_v94 in z for z in _sk.zeilen), _sk.zeilen)
+    check("kein Aufruf enthaelt sh -c",
+          not any(c[:2] == ["sh", "-c"] or "sh" == c[0]
+                  for c in _auf + _str), _auf + _str)
+
+    # M4 (abschliessende Pruefung): Begleitpakete OHNE Variante derselben
+    # Version gehoeren dazu - Debian 'linux-headers-<ver>-common', Ubuntu
+    # 'linux-headers-<ver>'. Die Simulation prueft sie wie alle anderen.
+    _basis43 = _v43[:-len("-amd64")]
+    _dpkg_c = _DPKG_ZEILEN + (f"linux-headers-{_basis43}-common install ok installed\n"
+                              f"linux-headers-{_v94[:-len('-amd64')]}-common install ok installed\n")
+    _sim_c = _SIM_OK + f"Purg linux-headers-{_basis43}-common [6.12.43-1] []\n"
+    _auf, _str, _sk = _aufraeum_lauf((0, _sim_c), dpkg=_dpkg_c)
+    _purge = [c for c in _str if "purge" in c]
+    _namen = sorted(t for t in (_purge[0] if _purge else []) if t.startswith("linux-"))
+    check("Debian: linux-headers-<ver>-common des alten Kernels wird mit entfernt",
+          f"linux-headers-{_basis43}-common" in _namen, _namen)
+    check("... das -common des behaltenen Kernels nicht",
+          not any("6.12.94" in n for n in _namen), _namen)
+    _ub_alt, _ub_neu = "6.8.0-40-generic", "6.8.0-45-generic"
+    _ub_mitte = "6.8.0-42-generic"
+    _dpkg_u = "\n".join([f"linux-image-{v} install ok installed"
+                         for v in (_ub_alt, _ub_mitte, _ub_neu)]
+                        + ["linux-headers-6.8.0-40 install ok installed",
+                           "linux-headers-6.8.0-40-generic install ok installed"]) + "\n"
+    _sim_u = ("Purg linux-image-6.8.0-40-generic []\n"
+              "Purg linux-headers-6.8.0-40-generic []\nPurg linux-headers-6.8.0-40 []\n")
+    _vgl_echt = _vgl
+
+    def _vgl_ubuntu(a, b):
+        def n(r):
+            return tuple(int(x) for x in re.findall(r"\d+", r.split("-generic")[0]))
+        return (n(a) > n(b)) - (n(a) < n(b))
+
+    _vgl = _vgl_ubuntu
+    try:
+        _auf, _str, _sk = _aufraeum_lauf((0, _sim_u), laufend=_ub_neu, dpkg=_dpkg_u)
+    finally:
+        _vgl = _vgl_echt
+    _purge = [c for c in _str if "purge" in c]
+    _namen = sorted(t for t in (_purge[0] if _purge else []) if t.startswith("linux-"))
+    check("Ubuntu: linux-headers-<ver> ohne Variante wird mit entfernt",
+          "linux-headers-6.8.0-40" in _namen, (_namen, _sk.zeilen))
+
+    _SIM_FREMD = (f"Remv linux-image-amd64 [6.12.118-1] []\n"
+                  f"Purg linux-image-{_v43} [6.12.43-1] []\n")
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_FREMD))
+    check("fremdes Remv: kein 'purge -y'",
+          not [c for c in _str if "purge" in c], _str)
+    check("fremdes Remv: Protokoll nennt linux-image-amd64",
+          any("linux-image-amd64" in z for z in _sk.zeilen), _sk.zeilen)
+    _auf, _str, _sk = _aufraeum_lauf(
+        (0, f"Purg linux-image-{_v43} []\nPurg grub-pc [1] []\n"))
+    check("fremdes Purg: kein 'purge -y', Name im Protokoll",
+          not _str and any("grub-pc" in z for z in _sk.zeilen), _sk.zeilen)
+    _auf, _str, _sk = _aufraeum_lauf((100, "E: kaputt\n" + _SIM_OK))
+    check("Simulation mit Code 100: nicht purgen",
+          not _str and any("100" in z for z in _sk.zeilen), _sk.zeilen)
+
+    try:
+        _auf, _str, _sk = _aufraeum_lauf((0, ""), run_wirft=True)
+        _wurf = None
+    except Exception as exc:  # noqa: BLE001
+        _wurf, _sk, _str = exc, _Sink(), []
+    check("Ausnahme in run: keine Ausnahme nach aussen", _wurf is None,
+          repr(_wurf))
+    check("Ausnahme in run: Protokollzeile, kein Purge",
+          not _str and any("Platte weg" in z for z in _sk.zeilen),
+          _sk.zeilen)
+
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK), laufend="6.12.7+deb13-amd64")
+    check("laufender Kernel nicht unter den installierten: nichts, mit Grund",
+          not _str and not [c for c in _auf if _ist_sim(c)]
+          and any("6.12.7+deb13-amd64" in z for z in _sk.zeilen), _sk.zeilen)
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK), laufend=_v94)
+    check("118 wartet auf Neustart: nichts zu entfernen, kein Purge",
+          not _str, _str)
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK), purge_code=100)
+    check("Purge scheitert: kein Wurf, Fehlzeile im Protokoll",
+          any("100" in z for z in _sk.zeilen), _sk.zeilen)
+
+# dpkg scheitert (Zeitueberschreitung 124): nichts entfernen, nie raten
+    _auf, _str, _sk = _aufraeum_lauf((0, _SIM_OK), vgl_code=124)
+    check("dpkg-Vergleich scheitert (124): kein purge",
+          not _str and not [c for c in _auf if _ist_sim(c)], _str)
+    check("dpkg-Vergleich scheitert (124): Protokollzeile mit Code",
+          any("124" in z for z in _sk.zeilen), _sk.zeilen)
+
+# der Versionsvergleich im Betrieb: dpkg --compare-versions, als Liste
+_vg = getattr(agent, "kernel_vergleich", None)
+check("kernel_vergleich gibt es", callable(_vg))
+if callable(_vg):
+    _cmds = []
+
+    def _r2(cmd, timeout=None, **kw):
+        _cmds.append(list(cmd))
+        a, op, b = cmd[2], cmd[3], cmd[4]
+        ka = tuple(int(x) for x in re.findall(r"\d+", a))
+        kb = tuple(int(x) for x in re.findall(r"\d+", b))
+        return (0 if (op == "gt" and ka > kb) or (op == "lt" and ka < kb)
+                else 1), ""
+
+    _echt_run = agent.run
+    agent.run = _r2
+    try:
+        _g = (_vg("6.12.118+deb13-amd64", "6.12.94+deb13-amd64"),
+              _vg("6.12.43+deb13-amd64", "6.12.94+deb13-amd64"),
+              _vg("6.12.43+deb13-amd64", "6.12.43+deb13-amd64"))
+    finally:
+        agent.run = _echt_run
+    check("kernel_vergleich: groesser, kleiner, gleich",
+          _g[0] > 0 and _g[1] < 0 and _g[2] == 0, _g)
+    check("kernel_vergleich ruft dpkg --compare-versions als Liste",
+          bool(_cmds) and all(c[:2] == ["dpkg", "--compare-versions"]
+                              for c in _cmds), _cmds)
+
+
+# ======================================================================
+# Faehigkeit und Heartbeat
+# ======================================================================
+print()
+print("--- Kernel aufraeumen: Faehigkeit ---")
+_moeg = getattr(agent, "kernel_aufraeumen_moeglich", None)
+check("kernel_aufraeumen_moeglich gibt es", callable(_moeg))
+if callable(_moeg):
+    _echt_f = (agent.paketmanager, agent.is_proxmox)
+    try:
+        for _mgr, _pve, _soll in (("apt", False, True), ("apt", True, False),
+                                  ("zypper", False, False),
+                                  ("dnf", False, False), ("", False, False)):
+            agent.paketmanager = lambda m=_mgr: m
+            agent.is_proxmox = lambda p=_pve: p
+            check(f"moeglich: {_mgr or 'kein'} / proxmox={_pve} -> {_soll}",
+                  _moeg() is _soll, _moeg())
+    finally:
+        agent.paketmanager, agent.is_proxmox = _echt_f
+
+# Beide Stellen, die den Heartbeat-/Anmeldeinhalt bauen, melden das Feld.
+_stellen = [d for d in ast.walk(_baum) if isinstance(d, ast.Dict)
+            and any(isinstance(k, ast.Constant) and k.value == "os_version"
+                    for k in d.keys)]
+check("zwei Stellen bauen die os_version-Nutzlast", len(_stellen) == 2,
+      len(_stellen))
+# Seit der abschliessenden Pruefung (M2) meldet nur der Heartbeat das Feld,
+# und zwar gemerkt (M1); die Anmeldung verwarf es im Backend ohnehin.
+_werte = []
+for _d in _stellen:
+    _schl = {k.value: v for k, v in zip(_d.keys, _d.values)
+             if isinstance(k, ast.Constant)}
+    _w = _schl.get("kernel_aufraeumen_moeglich")
+    _werte.append(ast.unparse(_w) if _w is not None else None)
+check("genau eine Nutzlast meldet die Faehigkeit, gemerkt",
+      sorted(_werte, key=str) == sorted([None, "kernel_faehigkeit_gemerkt()"], key=str),
+      _werte)
+
+
+# ======================================================================
+# Patch-Auftrag ruft das Aufraeumen nur auf Wunsch und nach Erfolg
+# ======================================================================
+print()
+print("--- Kernel aufraeumen: Patch-Auftrag ---")
+_ATTR = ("api", "reboot_reasons", "IS_WINDOWS", "patch_linux", "do_scan",
+         "trigger_reboot", "bericht_abliefern", "kernel_aufraeumen",
+         "reboot_required_strong")
+
+
+def _job(params, patch_ok):
+    """handle_job(patch) mit Attrappen; Aufrufe von kernel_aufraeumen."""
+    echt = {n: getattr(agent, n) for n in _ATTR}
+    gerufen = []
+    reihe = []
+    agent.api = lambda *a, **kw: {}
+    agent.reboot_reasons = lambda: []
+    agent.reboot_required_strong = lambda: False
+    agent.IS_WINDOWS = False
+    agent.patch_linux = lambda sink: patch_ok
+    agent.kernel_aufraeumen = lambda sink: (gerufen.append(1),
+                                            reihe.append("kern"))
+    agent.do_scan = lambda job_id=None: (reihe.append("scan"),
+                                         {"found": 0})[1]
+    agent.trigger_reboot = lambda d: None
+    agent.bericht_abliefern = lambda b: True
+    try:
+        agent.handle_job({"id": 1, "type": "patch", "params": params})
+    finally:
+        for n, w in echt.items():
+            setattr(agent, n, w)
+    return len(gerufen), reihe
+
+
+_n, _reihe = _job({"kernel_aufraeumen": True}, True)
+check("Patch ok + Parameter wahr: genau ein Aufruf", _n == 1, _n)
+check("Aufraeumen vor dem Nachlauf-Scan", _reihe[:2] == ["kern", "scan"],
+      _reihe)
+for _txt, _par, _ok in (("Parameter falsch", {"kernel_aufraeumen": False}, True),
+                        ("Parameter fehlt", {}, True),
+                        ("Parameter als Text 'true'",
+                         {"kernel_aufraeumen": "true"}, True),
+                        ("Patch fehlgeschlagen", {"kernel_aufraeumen": True},
+                         False)):
+    _n, _ = _job(_par, _ok)
+    check(f"{_txt}: kein Aufruf", _n == 0, _n)
+
+
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

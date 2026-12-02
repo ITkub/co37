@@ -22,6 +22,7 @@ Aufruf:
     python3 tests/harness-test.py
 """
 import importlib.util
+import re
 import os
 import socket
 import stat
@@ -518,5 +519,42 @@ fest = [z.strip() for z in zeilen
         if "python3" in z and "for kandidat in" not in z and "echo" not in z]
 check("kein fest verdrahtetes python3 mehr im Ablauf", not fest, fest[:2])
 
+# ----------------------------------------------------------------------
+# K7: eine Reihe muss ihr Ende belegen
+# ----------------------------------------------------------------------
+# Ein ungefangenes sys.exit(0) mitten in einer Reihe ergab Exitcode 0 und
+# damit ein gruenes Haekchen fuer alles, was danach nicht mehr lief. Jede
+# Reihe schreibt deshalb als letzte Zeile "Reihe vollstaendig"; fehlt
+# sie, wertet run-tests.sh die Reihe als rot.
+_quelle = SKRIPT.read_text(encoding="utf-8")
+_a = _quelle.find("\nauswerten() {")
+_e = _quelle.find("\n}\n", _a)
+_funktion = _quelle[_a:_e + 3] if _a >= 0 and _e > _a else ""
+
+
+def auswerten_mit(ausgabe: str, code: int) -> tuple[str, str]:
+    skript = ("AUSFUEHRLICH=0; gesamt=0; fehlerhaft=0; zeit_gesamt=0\n" + _funktion
+              + '\nauswerten probe "$(cat)" ' + str(code) + ' ""\necho "FEHLERHAFT=$fehlerhaft"\n')
+    r = subprocess.run(["bash", "-c", skript], input=ausgabe, capture_output=True,
+                       text=True, timeout=30)
+    return r.stdout, r.stderr
+
+
+check("auswerten() ist in run-tests.sh auffindbar", bool(_funktion))
+_aus, _err = auswerten_mit("ok     eins\nok     zwei\n", 0)
+check("Exitcode 0 ohne Schlusszeile: rot", "FEHLERHAFT=1" in _aus, (_aus, _err))
+check("... mit einer Begruendung", "Reihe vollstaendig" in _aus, _aus)
+_aus, _err = auswerten_mit("ok     eins\nReihe vollstaendig\n", 0)
+check("Exitcode 0 mit Schlusszeile: gruen", "FEHLERHAFT=0" in _aus, (_aus, _err))
+
+# Und jede eingetragene Reihe schreibt sie wirklich.
+_dateien = sorted(set(re.findall(r"tests/[a-z0-9-]+-test\.(?:py|js)", _quelle)))
+_ohne = [d for d in _dateien
+         if 'print("Reihe vollstaendig")' not in (HIER.parent / d).read_text(encoding="utf-8")
+         and 'console.log("Reihe vollstaendig")' not in (HIER.parent / d).read_text(encoding="utf-8")]
+check("alle eingetragenen Reihen schreiben die Schlusszeile",
+      _dateien and not _ohne, _ohne[:5])
+
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

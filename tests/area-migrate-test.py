@@ -128,4 +128,5 @@ ok2, missing2 = migrate.verify(engine2)
 check("verify() nach dem Aufstieg vollstaendig", ok2, missing2)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

@@ -431,4 +431,5 @@ finally:
           call("/api/v1/hosts", hdr=adm)[0] == 200)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

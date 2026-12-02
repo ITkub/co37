@@ -263,4 +263,5 @@ check("das Token der ersten Anmeldung gilt weiter",
       "HTTP" not in hb(), hb())
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

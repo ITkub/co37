@@ -68,11 +68,17 @@ erscheinen:
 | `CO-37 Backend` | — | Backend/Schema-Fehler oder Endpunkt nicht erreichbar |
 | `CO-37 Agents online` | ein Host offline | alle offline |
 | `CO-37 Wartet auf Freigabe` | > 0 | — |
-| `CO-37 Updates offen` | Updates offen | sicherheitsrelevante Updates |
+| `CO-37 Updates offen` | Updates offen, oder die letzte Prüfung eines Hosts ist fehlgeschlagen | sicherheitsrelevante Updates |
 | `CO-37 Neustart noetig` | > 0 | — |
 | `CO-37 Agents veraltet` | > 0 | — |
 | `CO-37 Lizenz` | < 30 Tage / am Hostlimit | < 14 Tage / abgelaufen |
 | `CO-37 Eigenes Update` | neue CO-37-Version verfügbar | — |
+
+**Nach einem Update von CO-37** liegt der neue Check unter
+`/opt/co37/packaging/checkmk/`, ausgeführt wird aber die Kopie unter
+`/usr/lib/check_mk_agent/local/`. Ändert sich ein Check, den
+`install`-Befehl oben noch einmal ausführen. Seit 0.53.0 meldet er eine
+fehlgeschlagene Prüfung als WARN; die ältere Kopie kennt das nicht.
 
 Läuft das Backend hinter einem Port ≠ 8080 oder liegt `data/` woanders,
 lässt sich das über Umgebungsvariablen setzen (`CO37_URL`,
@@ -136,7 +142,9 @@ zusätzliche Dienste an **genau diesen** Checkmk-Host. Alle mit dem Präfix
 abheben (relevant, wenn der CO-37-Server selbst ein überwachter Host ist):
 
 - `CO-37 Agent Kontakt` — hat der Agent sich zuletzt gemeldet (Server-Sicht)
-- `CO-37 Agent Updates` — offene/sicherheitsrelevante Updates laut CO-37
+- `CO-37 Agent Updates` — offene/sicherheitsrelevante Updates laut CO-37;
+  WARN auch dann, wenn die letzte Prüfung des Hosts fehlgeschlagen ist
+  (etwa eine kaputte Paketquelle) — „0 Updates“ wäre dann nicht belegt
 - `CO-37 Agent Neustart` — Neustart nötig
 - `CO-37 Agent Version` — veraltet
 

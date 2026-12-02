@@ -699,6 +699,11 @@ const LED = {ok:"ok", pending:"pending", reboot:"reboot", offline:"", run:"run"}
 /* ---------- Übersicht ---------- */
 function render(){
   renderRackHead();
+  // "Pakete installieren" nur, wenn es etwas zu installieren gibt - nach
+  // derselben Regel wie der Knopf an der Hostzeile. Sonst stand er immer
+  // da und meldete beim Klick nur "kein Host braucht ein Paket".
+  document.getElementById("btnInstallAll").style.display =
+    (ME && ME.is_admin && HOSTS.some(brauchtPaket)) ? "" : "none";
   const q = document.getElementById("filter").value.toLowerCase();
   const fs = document.getElementById("fState").value;
 
@@ -921,6 +926,7 @@ function renderUnit(h, i, admin, level = 0){
         <div class="hostname">${esc(h.display_name || h.hostname)}</div>
         <div class="sub">${esc(h.hostname)}${notes.length ? " · " + esc(notes.join(" · ")) : ""}</div>
         ${letzteAktion ? `<div class="lastaction">${esc(letzteAktion)}</div>` : ""}
+        ${h.pruefung_fehlgeschlagen ? `<div class="sub"><span class="chip warn pruefung-fehlt" title="${esc(t("note.pruefung_fehlt_hint"))}">${esc(t("note.pruefung_fehlt"))}</span></div>` : ""}
       </div>
       <div class="os">${h.os_type || "—"}</div>
       <div class="updates"><span class="chip ${upd?"warn":"zero"}">${upd}</span></div>
@@ -1366,6 +1372,10 @@ function rebootHost(id){
   const h = HOSTS.find(x => x.id === id);
   REBOOT_ID = id;
   const linked = hasDt(h);
+  // Den Haken gibt es nur, wenn eine Downtime ueberhaupt gesetzt werden
+  // kann: Checkmk angebunden und der Host verknuepft. Sonst geht der
+  // Auftrag ohne Downtime hinaus.
+  const dtMoeglich = cmkAngebunden() && linked;
 
   document.getElementById("rbTitle").textContent =
     t("reboot.dialog_title", { host: h.display_name || h.hostname });
@@ -1376,13 +1386,16 @@ function rebootHost(id){
   // "alle Checkmk-Hosts". Ohne Ziel bleibt er aus - er liesse sich ohnehin
   // nicht erfuellen, und der Hinweis darunter sagt es. Wer es trotzdem will,
   // kann ihn setzen.
-  rbDowntime.checked = linked;
+  rbDowntime.checked = dtMoeglich;
+  document.getElementById("rbDtRow").style.display = dtMoeglich ? "" : "none";
+  document.getElementById("rbDtMinRow").style.display = dtMoeglich ? "" : "none";
   rbDtMin.value = h.downtime_minutes || 30;
   rbGrace.value = 10;
 
-  document.getElementById("rbWarn").innerHTML = linked
-    ? t("reboot.downtime_target", { ziel: esc(dtTargetText(h)) })
-    : `<span style="color:var(--led-pending)">${t("reboot.no_link")}</span>`;
+  document.getElementById("rbWarn").innerHTML = !cmkAngebunden() ? ""
+    : linked
+      ? t("reboot.downtime_target", { ziel: esc(dtTargetText(h)) })
+      : `<span style="color:var(--led-pending)">${t("reboot.no_link")}</span>`;
 
   document.getElementById("dlgReboot").showModal();
 }
@@ -1392,7 +1405,8 @@ document.getElementById("rbGo").onclick = async () => {
   const dtMin = parseInt(rbDtMin.value) || 30;
   await api("POST", `/api/v1/hosts/${REBOOT_ID}/jobs`, {
     job_type: "reboot",
-    set_downtime: rbDowntime.checked,
+    set_downtime: document.getElementById("rbDtRow").style.display !== "none"
+                  && rbDowntime.checked,
     grace_minutes: grace,
     downtime_minutes: dtMin,
     params: {}
@@ -1656,7 +1670,10 @@ function renderRackHead(){
     if (i === 0) return `<div class="slot">${esc(t(label))}</div>`;
     if (!label) return "<div></div>";
     const last = i === RACK_COLUMNS.length - 1;
-    return `<div${last ? ' style="text-align:right"' : ""}>${esc(t(label))}</div>`;
+    // Die Checkmk-Spalte traegt dieselbe Klasse wie ihre Datenzellen -
+    // ohne Checkmk blendet das Stylesheet beide gemeinsam aus.
+    const cls = label === "rack.checkmk" ? ' class="cmk"' : "";
+    return `<div${cls}${last ? ' style="text-align:right"' : ""}>${esc(t(label))}</div>`;
   }).join("");
 }
 
@@ -1664,6 +1681,19 @@ function renderRackHead(){
 // "alle Checkmk-Hosts" ersetzt die Verknuepfung - ohne diese Pruefung
 // warnt die Oberflaeche weiter vor einem fehlenden Checkmk-Host,
 // obwohl das Backend die Downtime setzt.
+/**
+ * Ob ein Checkmk angebunden ist. Kommt aus /api/v1/me und gilt fuer jede
+ * Rolle - CMK_STATUS laedt nur fuer Administratoren.
+ */
+function cmkAngebunden(){
+  return !!(ME && ME.checkmk_angebunden);
+}
+
+/** Blendet ohne angebundenes Checkmk alle mit nur-cmk markierten Stellen aus. */
+function checkmkSichtbarkeit(){
+  document.body.classList.toggle("ohne-cmk", !cmkAngebunden());
+}
+
 function hasDt(h){
   return !!(h.checkmk_hosts?.length || h.checkmk_downtime_all);
 }
@@ -1700,12 +1730,15 @@ function editHost(id){
 
   // Planung vorbelegen
   plWhen.value = "";
-  plDowntime.checked = true;
   plGrace.value = 120;
   const linked = hasDt(h);
-  document.getElementById("plHint").innerHTML = linked
-    ? t("plan.downtime_summary", { minuten: h.downtime_minutes, ziel: esc(dtTargetText(h)) })
-    : `<span style="color:var(--led-pending)">${t("plan.no_link_hint")}</span>`;
+  const dtMoeglich = cmkAngebunden() && linked;
+  plDowntime.checked = dtMoeglich;
+  plDtRow.style.display = dtMoeglich ? "" : "none";
+  document.getElementById("plHint").innerHTML = !cmkAngebunden() ? ""
+    : linked
+      ? t("plan.downtime_summary", { minuten: h.downtime_minutes, ziel: esc(dtTargetText(h)) })
+      : `<span style="color:var(--led-pending)">${t("plan.no_link_hint")}</span>`;
 
   // Erster Reiter beim Öffnen
   document.querySelectorAll("#hTabs button").forEach((x,i) => x.classList.toggle("on", i === 0));
@@ -1717,19 +1750,25 @@ function editHost(id){
   upTime.value = h.patch_time || "03:00";
   upGrace.value = h.patch_grace_hours || 4;
   upReboot.checked = !!h.patch_auto_reboot;
+  kernelSchalterZeigen(h);
   document.getElementById("upNext").textContent = h.next_patch_run
     ? fmtTime(h.next_patch_run) : "—";
   document.getElementById("upLast").textContent = h.last_patch_run
     ? fmtTime(h.last_patch_run) : t("plan.never");
-  document.getElementById("upRebootHint").innerHTML = (linked
-    ? t("plan.reboot_downtime_hint", { minuten: h.downtime_minutes })
-    : `<span style="color:var(--led-pending)">${t("plan.reboot_no_link_hint")}</span>`)
-    // Das Wartungsfenster aus dem Reiter Allgemein greift auch hier. Ohne
-    // diesen Hinweis wundert man sich, warum der Neustart trotz Haken
-    // ausbleibt.
-    + (h.maintenance_window
-      ? t("plan.reboot_window_hint", { fenster: esc(h.maintenance_window) })
-      : "");
+  // Ohne Checkmk kein Checkmk-Hinweis: der geplante Patch startet dann
+  // einfach ohne Downtime neu.
+  const dtHinweis = !cmkAngebunden() ? ""
+    : linked
+      ? t("plan.reboot_downtime_hint", { minuten: h.downtime_minutes })
+      : `<span style="color:var(--led-pending)">${t("plan.reboot_no_link_hint")}</span>`;
+  // Das Wartungsfenster aus dem Reiter Allgemein greift auch hier. Ohne
+  // diesen Hinweis wundert man sich, warum der Neustart trotz Haken
+  // ausbleibt. Der Umbruch dazwischen nur, wenn davor etwas steht.
+  const fensterHinweis = h.maintenance_window
+    ? t("plan.reboot_window_hint", { fenster: esc(h.maintenance_window) })
+    : "";
+  document.getElementById("upRebootHint").innerHTML =
+    [dtHinweis, fensterHinweis].filter(Boolean).join("<br>");
   renderDays();
 
   renderPicker();
@@ -1783,7 +1822,9 @@ document.getElementById("plSet").onclick = async () => {
 
   const h = HOSTS.find(x => x.id === EDIT_ID);
   const linked = hasDt(h);
-  const wantDt = plDowntime.checked;
+  // Verborgene Zeile heisst: keine Downtime moeglich, gleich was der
+  // Haken zuletzt war.
+  const wantDt = plDtRow.style.display !== "none" && plDowntime.checked;
 
   let msg = t("ask.schedule_reboot",
                { host: h.hostname, zeit: when.toLocaleString(zeitSprache()) }) + "\n\n";
@@ -1813,6 +1854,18 @@ document.getElementById("plSet").onclick = async () => {
   toast(t("msg.reboot_scheduled"));
 };
 
+/**
+ * Zeigt den Host-Schalter "Alte Kernel aufraeumen" nur an Hosts, die es
+ * koennen (kernel_aufraeumen_moeglich === true). null heisst "noch nicht
+ * ermittelt", false "kann es nicht" - beides bleibt verborgen.
+ */
+function kernelSchalterZeigen(h){
+  const sichtbar = h.kernel_aufraeumen_moeglich === true;
+  hKernelRow.style.display = sichtbar ? "" : "none";
+  document.getElementById("hKernelHint").style.display = sichtbar ? "" : "none";
+  hKernel.checked = sichtbar && !!h.kernel_aufraeumen;
+}
+
 document.getElementById("hSave").onclick = async () => {
   if (upEnabled.checked && (!PATCH_DAYS.size || !upTime.value)){
     toast(t("msg.need_day_time"), true); return;
@@ -1828,7 +1881,10 @@ document.getElementById("hSave").onclick = async () => {
     patch_days: [...PATCH_DAYS],
     patch_time: upTime.value || null,
     patch_auto_reboot: upReboot.checked,
-    patch_grace_hours: parseInt(upGrace.value) || 4
+    patch_grace_hours: parseInt(upGrace.value) || 4,
+    // Nur mitschicken, wo der Schalter zu sehen war: an einem Host, der es
+    // nicht kann, gibt es nichts zu setzen.
+    ...(hKernelRow.style.display !== "none" ? { kernel_aufraeumen: hKernel.checked } : {})
   });
   document.getElementById("dlgHost").close();
   await load();
@@ -1921,7 +1977,7 @@ document.getElementById("btnSettings").onclick = () => {
   // Die Routen dahinter sind ohnehin auf Administratoren beschraenkt -
   // aufrufen wuerde nur 403 erzeugen und den Dialog mit Fehlern fuellen.
   if (isAdmin){
-    loadAgentsTab(); loadUpdate(); loadCmkForm(); loadRollout(); loadBuildStatus();
+    loadAgentsTab(); loadUpdate(); loadCmkForm(); loadRollout(); loadKernelAufraeumen(); loadBuildStatus();
     loadUsers(); loadAudit(); loadProxy(); loadAreasTab(); loadSyslog();
     loadMfaPolicy();
   }
@@ -1938,15 +1994,22 @@ document.getElementById("dlgSettings").addEventListener("close", () => {
 });
 
 document.getElementById("cSave").onclick = async () => {
+  // Leere URL heisst Trennen - das Backend loescht dann die Anbindung.
+  const trennen = !cUrl.value.trim();
   await api("POST", "/api/v1/checkmk/config", {
     url: cUrl.value.trim(), site: cSite.value.trim(), user: cUser.value.trim(),
     secret: cSecret.value, verify_ssl: cVerify.checked
   });
   cSecret.value = "";
   CMK_STATUS = null;
+  // Anbindung neu lesen, damit die Checkmk-Stellen sofort erscheinen oder
+  // verschwinden - nicht erst beim naechsten Neuladen der Seite.
+  try { ME = await api("GET", "/api/v1/me"); } catch(e){}
+  checkmkSichtbarkeit();
+  render();
   await loadCmk();
   await loadCmkForm();
-  toast(t("msg.cmk_connected"));
+  toast(t(trennen ? "msg.cmk_disconnected" : "msg.cmk_connected"));
 };
 
 /* ---------- Agents ---------- */
@@ -2190,6 +2253,50 @@ document.getElementById("pkgBuild").onclick = async () => {
   toast(t("msg.build_requested"));
   loadBuildStatus();
 };
+
+/* ---------- Kernel aufraeumen (globaler Schalter) ---------- */
+let KA_STAND = null;
+
+async function loadKernelAufraeumen(){
+  let r;
+  try { r = await api("GET", "/api/v1/kernel-aufraeumen"); } catch(e){ return; }
+  KA_STAND = r;
+  kaGlobal.checked = !!r.an;
+  // Ohne faehigen Host gibt es nichts zu schalten.
+  kaGlobal.disabled = !r.faehig;
+  kaZahl.textContent = (r.faehig && r.eingeschaltet < r.faehig)
+    ? t("settings.kernel.zahl", { anzahl: r.eingeschaltet, von: r.faehig }) : "";
+}
+
+async function kernelAufraeumenKlick(){
+  const an = kaGlobal.checked;
+  // Setzen, obwohl einzelne Hosts bewusst aus sind: erst sagen, welche
+  // dabei wieder angehen. Der Dialog kann lange offen sein - die Namen
+  // kommen deshalb frisch vom Server, nicht vom Oeffnen. Scheitert das
+  // Abrufen, wird nichts gesendet und der Haken zurueckgestellt.
+  if (an){
+    let frisch;
+    try { frisch = await api("GET", "/api/v1/kernel-aufraeumen"); }
+    catch(e){ kaGlobal.checked = false; return; }
+    if (frisch.aus && frisch.aus.length
+        && !confirm(t("ask.kernel_alle", { hosts: frisch.aus.join(", ") }))){
+      kaGlobal.checked = false;
+      return;
+    }
+  }
+  try {
+    KA_STAND = await api("POST", "/api/v1/kernel-aufraeumen", { an });
+  } catch(e){
+    await loadKernelAufraeumen();
+    return;
+  }
+  await loadKernelAufraeumen();
+  // Die Host-Schalter hängen daran - die Liste muss den neuen Stand zeigen.
+  await load();
+  toast(t("msg.saved"));
+}
+
+document.getElementById("kaGlobal").onchange = kernelAufraeumenKlick;
 
 /* ---------- Agent-Updates ---------- */
 const RO_STATE = {
@@ -3287,7 +3394,9 @@ async function rebootArea(areaId){
     try {
       await api("POST", `/api/v1/hosts/${h.id}/jobs`, {
         job_type: "reboot",
-        set_downtime: true,
+        // Ohne Checkmk keine Downtime - sonst blockiert eine noch
+        // hinterlegte Bereichs-Verknuepfung den Neustart.
+        set_downtime: cmkAngebunden(),
         grace_minutes: 10,
         downtime_minutes: (a && a.downtime_minutes) || h.downtime_minutes || 30,
         // source_area_id wie bei patchArea() - die Downtime bei der
@@ -3371,6 +3480,7 @@ async function startApp(){
   }
   document.getElementById("whoami").textContent =
     ME.username + (ME.is_admin ? " · " + t("settings.users.role_admin") : "");
+  checkmkSichtbarkeit();
   // Reiter, die nur Administratoren sehen sollen
   document.querySelectorAll(".admin-only").forEach(el => {
     el.style.display = ME.is_admin ? "" : "none";

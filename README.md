@@ -140,6 +140,48 @@ Ab Checkmk 2.4 existiert **kein** Benutzer `automation` mehr von Haus aus.
 sofort geprüft; das Secret wird nur bei Erfolg gespeichert, verschlüsselt, und
 ist danach nicht mehr abrufbar.
 
+**„TLS-Zertifikat prüfen“ bleibt an.** Ohne die Prüfung geht das
+Automation-Secret an eine Gegenstelle, deren Echtheit niemand geprüft hat —
+wer sich im Netz dazwischen setzt, bekommt es im Klartext. Der häufigste
+Grund, den Haken abzuschalten, ist die Fehlermeldung bei einer
+**IP-Adresse** in der URL: ein Zertifikat wird auf einen Namen ausgestellt,
+nicht auf eine Adresse, sofern es die Adresse nicht ausdrücklich führt.
+Die Lösung ist der Name: Checkmk unter seinem DNS-Namen eintragen
+(`https://checkmk.example.lan/…` statt `https://192.168.x.y/…`) und auf
+dem Checkmk-Server ein Zertifikat für genau diesen Namen hinterlegen, aus
+der eigenen internen CA oder von einer öffentlichen. Die Prüfung
+abzuschalten behebt die Fehlermeldung, nicht die Ursache.
+
+Ein Zertifikat einer öffentlichen CA kennt CO-37 von selbst. **Bei einer
+internen CA** reicht es nicht, sie in den Zertifikatsspeicher des Systems
+aufzunehmen: das Backend prüft mit dem mitgelieferten `certifi`-Bündel.
+Dafür die CA ins System aufnehmen und das Systembündel in
+`/etc/co37/backend.env` nennen, als root auf dem CO-37-Server:
+
+```
+cp interne-ca.crt /usr/local/share/ca-certificates/ && update-ca-certificates
+```
+```
+echo 'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' >> /etc/co37/backend.env
+```
+```
+systemctl restart co37-backend
+```
+
+Das Systembündel enthält die öffentlichen CAs weiterhin; der Bezug von
+Updates über GitHub prüft damit unverändert.
+
+### 2.4 Ohne Checkmk oder Checkmk trennen
+
+Solange kein Checkmk angebunden ist, blendet die Oberfläche alles aus, was nur
+mit Checkmk Sinn hat: die Reiter *Checkmk* und *Downtime* im Host-Dialog, den
+Downtime-Haken beim Neustart, die Checkmk-Spalte der Hostliste und die
+Verknüpfung im Bereich. Der Reiter *Checkmk* in den Einstellungen bleibt.
+
+Getrennt wird Checkmk, indem man unter *Einstellungen → Checkmk* die URL leert
+und speichert. Die Verknüpfungen an Hosts und Bereichen bleiben erhalten und
+sind nach erneutem Verbinden wieder da.
+
 ---
 
 # Teil 3 — Agent ausrollen
@@ -386,10 +428,30 @@ Leeres Feld bedeutet jederzeit.
 Scheitert Schritt 4, **unterbleibt der Neustart**. Der Host bleibt als
 neustartbedürftig markiert und sichtbar.
 
+Ausnahme für den Neustart nach Richtlinie (Patch aus dem Zeitplan von Host
+oder Bereich, Nachschlag, *Jetzt patchen*): Ist kein Checkmk angebunden oder
+der Host bzw. Bereich mit keinem Checkmk-Host verknüpft, wird **ohne
+Downtime** neu gestartet, das Auftragsprotokoll nennt den Grund. Ist eine
+Verknüpfung da, gilt das oben Gesagte. Ein Nachschlag nach einem Bereichslauf
+zählt die Verknüpfung des Bereichs mit.
+
+Ist Checkmk eingerichtet, aber der Zugang nicht lesbar (etwa nach einem
+Wechsel von `CO37_SECRET_KEY`), wird ein Neustart nach Richtlinie abgelehnt
+statt ohne Downtime ausgeführt; das Auftragsprotokoll nennt den Grund.
+
 Der **Neustart-Knopf** in der Übersicht nutzt dieselbe Kette, umgeht aber
-Richtlinie und Wartungsfenster — nicht die Downtime. Ist kein Checkmk-Host
-verknüpft, kommt eine ausdrückliche Warnung, dass das Monitoring Alarm schlagen
-wird.
+Richtlinie und Wartungsfenster — nicht die Downtime. Ist Checkmk angebunden,
+aber kein Checkmk-Host verknüpft, fehlt der Downtime-Haken, und eine
+ausdrückliche Warnung sagt, dass das Monitoring Alarm schlagen wird. Ohne
+Checkmk gibt es weder Haken noch Warnung.
+
+**Alte Kernel aufräumen** (nur Debian und Ubuntu, nicht Proxmox VE): ein
+Schalter je Host im Reiter *Update planen* und einer für alle unter
+*Einstellungen → Agents*. Ist er an, entfernt der Agent nach einem
+erfolgreichen Patchlauf alte Kernel derselben Variante. Es bleiben der
+laufende, jeder neuere und der nächstältere als Rückweg. Vorher simuliert er
+das Entfernen; stünde dabei irgendein anderes Paket auf der Liste, bricht er
+ab und entfernt nichts. Ab Werk ist der Schalter aus.
 
 ---
 
@@ -409,6 +471,9 @@ Montagmorgen im Betrieb patchen. Vorgabe sind vier Stunden.
 
 Ein Termin läuft nur einmal: `last_patch_run` wird gesetzt und gegen den Termin
 verglichen. Solange noch ein Patch-Auftrag offen ist, wird kein zweiter angelegt.
+
+Ohne Checkmk-Anbindung oder ohne Verknüpfung startet der Host nach dem Patch
+ohne Downtime neu (siehe *Wie der Neustart abläuft*).
 
 ---
 
@@ -618,6 +683,23 @@ Vorfall nicht mehr meldet. Reparatur von Hand, mit dem MSI unter seinem
 Originalnamen: `msiexec /i co37-agent-<version>.msi REINSTALL=ALL
 REINSTALLMODE=a /qn REBOOT=ReallySuppress`. Nicht `/fa` — dabei geht
 `REBOOT` verloren, und der Host startet neu.
+
+**Die Installationsaufgabe** heißt `CO37Installation`, liegt im Wurzelordner
+der Aufgabenplanung und läuft als SYSTEM. Sie startet auch im Akkubetrieb
+und wird beim Umschalten auf Akku nicht beendet. Der Agent beendet sich,
+während sie läuft, und schließt den Auftrag beim nächsten Start ab. Ist der
+Zustand der Aufgabe dann nicht lesbar, geschieht zunächst nichts; der
+Abschluss wird beim nächsten Start des Agenten nachgeholt. Ein MSI, das älter ist als der laufende Agent, wird
+nicht installiert, und die installierte Fassung liest der Agent aus der
+Registry (Eintrag *CO-37 Agent* unter *Programme und Features*).
+
+**Der Rückfall auf den Zertifikatsspeicher** greift bei jedem Fehler beim
+TLS-Aufbau, der auf ein unbrauchbares Zertifikatsbündel deutet, und
+wiederholt die Anfrage genau einmal. Vertraut wird dann faktisch dem
+mitgelieferten Bündel oder dem Zertifikatsspeicher von Windows — ein über
+`REQUESTS_CA_BUNDLE` gesetztes Bündel wird im Rückfall nicht benutzt. Die
+Prüfung des Serverzertifikats bleibt dabei an. Sobald eine Anfrage wieder
+über das Bündel durchgeht, meldet der Host keinen Rückfall mehr.
 
 ---
 

@@ -12,8 +12,10 @@ Protokoll: agent.log neben dieser Datei, mit einer Vorgaengerfassung
 agent.log.1. Unter Windows laeuft der Agent ohne Konsole - ohne diese
 Datei ist jede Fehlermeldung unsichtbar.
 """
+import functools
 import hashlib
 import json
+import ntpath
 import os
 import platform
 import re
@@ -366,7 +368,12 @@ def _anfrage(method: str, url: str, **argumente):
     """
     global RUECKFALL_AKTIV
     try:
-        return requests.request(method, url, **argumente)
+        antwort = requests.request(method, url, **argumente)
+        # Traegt das Buendel wieder, ist der Rueckfall vorbei (N8): sonst
+        # meldete ein einzelner TLS-Fehler den Host bis zum Prozessende
+        # als "Laufzeit unvollstaendig".
+        RUECKFALL_AKTIV = False
+        return antwort
     except OSError as exc:
         if not _buendel_defekt(exc):
             raise
@@ -1410,6 +1417,189 @@ def apt_inst_zeile(line: str):
     return (m.group(1), m.group(2)) if m else None
 
 
+def kernel_aufraeumen_moeglich() -> bool:
+    """
+    Kann dieser Host alte Kernel aufraeumen? Wahr genau dann, wenn apt und
+    nicht Proxmox VE (dort heissen die Pakete proxmox-kernel/pve-kernel
+    und haengen an Metapaketen, die hier nicht angefasst werden).
+
+    Das Backend erkennt Debian/Ubuntu nicht an os_version, deshalb meldet
+    der Agent es im Heartbeat selbst.
+    """
+    return paketmanager() == "apt" and not is_proxmox()
+
+
+# Fuer den Heartbeat je Prozess einmal ermittelt: is_proxmox() startet auf
+# jedem Debian ohne PVE ein dpkg-query, und der Heartbeat laeuft alle paar
+# Sekunden. Ob ein Host Proxmox ist, aendert sich nicht im laufenden
+# Prozess. Das Aufraeumen selbst fragt weiter frisch.
+_KERNEL_FAEHIG: Optional[bool] = None
+
+
+def kernel_faehigkeit_gemerkt() -> bool:
+    global _KERNEL_FAEHIG
+    if _KERNEL_FAEHIG is None:
+        _KERNEL_FAEHIG = kernel_aufraeumen_moeglich()
+    return _KERNEL_FAEHIG
+
+
+_KERNEL_IMAGE = re.compile(r"^linux-image-(\d[\w.+~-]*)$")
+# Das Paket muss aus der Datenbank stammen UND diesem Muster genuegen,
+# bevor sein Name in einen Befehl gelangt.
+_KERNEL_PAKET = re.compile(
+    r"^linux-(?:image|modules|modules-extra|headers)-\d[\w.+~-]*$")
+_KERNEL_BEGLEITER = ("linux-image-", "linux-modules-", "linux-modules-extra-",
+                     "linux-headers-")
+
+
+def kernel_variante(release: str) -> str:
+    """
+    Der Teil nach der Versionsnummer: '6.12.118+deb13-amd64' -> 'amd64',
+    '6.8.0-40-generic' -> 'generic', '6.1.0-30-cloud-amd64' ->
+    'cloud-amd64'. Erstes '-', dem ein Buchstabe folgt; '' wenn keins.
+    """
+    m = re.search(r"-(?=[A-Za-z])", release)
+    return release[m.end():] if m else ""
+
+
+def kernel_vergleich(a: str, b: str) -> int:
+    """
+    Vergleicht zwei Kernel-Releases derselben Variante mit
+    'dpkg --compare-versions' (Debian-Versionsregeln, nicht Textvergleich:
+    6.12.94 ist kleiner als 6.12.118). Positiv wenn a > b, negativ wenn
+    a < b, 0 wenn gleich. Beide Werte stammen aus der Paketdatenbank und
+    sind gegen _KERNEL_IMAGE geprueft; sie stehen als eigene Argumente.
+    """
+    if a == b:
+        return 0
+    code, out = run(["dpkg", "--compare-versions", a, "gt", b], timeout=60)
+    if code == 0:
+        return 1
+    if code == 1 and not out.strip():
+        # "nicht groesser": dpkg schweigt. Code 1 MIT Text kommt von
+        # run() bei einem Startfehler und ist kein Vergleichsergebnis.
+        return -1
+    # Zeitueberschreitung (124), Startfehler oder anderer Fehler:
+    # nicht raten, sonst ordnet die Sortierung beliebig und ein neuerer
+    # Kernel koennte auf der Entfernliste landen.
+    raise RuntimeError(
+        f"dpkg --compare-versions fehlgeschlagen (Code {code}): "
+        f"{out.strip()[:200]}")
+
+
+def kernel_aufraeum_plan(installiert: list, laufend: str, vergleich):
+    """
+    (behalten, entfernen) als Listen von Kernel-Releases. Reine Funktion.
+
+    Betrachtet werden nur Pakete 'linux-image-<release>' der Variante des
+    laufenden Kernels; Metapakete (linux-image-amd64), -dbg und fremde
+    Varianten (lowlatency, rt, ...) tauchen in keiner Liste auf.
+    Behalten: der laufende, jeder neuere, und der naechstaeltere. Ist der
+    laufende Kernel nicht unter den installierten, wird nichts entfernt.
+    """
+    variante = kernel_variante(laufend)
+    releases = []
+    for name in installiert:
+        m = _KERNEL_IMAGE.match(name)
+        if not m:
+            continue
+        rel = m.group(1)
+        if rel.endswith(("-dbg", "-dbgsym")):
+            continue
+        if variante and kernel_variante(rel) == variante and rel not in releases:
+            releases.append(rel)
+    releases.sort(key=functools.cmp_to_key(vergleich), reverse=True)
+    if laufend not in releases:
+        return releases, []
+    grenze = releases.index(laufend) + 2   # laufende + neuere + ein aelterer
+    return releases[:grenze], releases[grenze:]
+
+
+def kernel_aufraeumen(sink: LogSink) -> None:
+    """
+    Entfernt alte Kernel nach dem Patchlauf (Regel: kernel_aufraeum_plan).
+
+    Erst 'apt-get -s purge' simulieren; steht dort ein Remv/Purg fuer ein
+    Paket ausserhalb der Liste, wird abgebrochen. Der Patchlauf bleibt in
+    jedem Fall erfolgreich: jeder Fehler hier kommt nur ins Protokoll.
+    """
+    try:
+        if not kernel_aufraeumen_moeglich():
+            sink.write("Kernel aufraeumen: auf diesem Host nicht moeglich.")
+            return
+        code, out = run(
+            ["dpkg-query", "-W", "-f=${Package} ${Status}\n",
+             "linux-image-*", "linux-modules-*", "linux-modules-extra-*",
+             "linux-headers-*"], timeout=120)
+        installiert = []
+        for zeile in out.splitlines():
+            teile = zeile.split(None, 1)
+            if len(teile) == 2 and teile[1].strip() == "install ok installed":
+                installiert.append(teile[0])
+        laufend = os.uname().release
+        behalten, entfernen = kernel_aufraeum_plan(
+            installiert, laufend, kernel_vergleich)
+        if laufend not in behalten:
+            sink.write(f"Kernel aufraeumen: laufender Kernel {laufend} ist "
+                       f"nicht unter den installierten Kerneln der eigenen "
+                       f"Variante - es wird nichts entfernt.")
+            return
+        sink.write(f"Kernel aufraeumen, Variante "
+                   f"{kernel_variante(laufend)}: behalten "
+                   f"{', '.join(behalten)}.")
+        sink.write("Kernel anderer Varianten bleiben unangetastet.")
+        if not entfernen:
+            sink.write("Kernel aufraeumen: nichts zu entfernen.")
+            return
+        menge = set(installiert)
+        pakete = []
+        for rel in entfernen:
+            # Begleitpakete ohne Variante derselben Version: Debian
+            # 'linux-headers-<ver>-common', Ubuntu 'linux-headers-<ver>'.
+            # Haengt noch ein behaltener Kernel daran, faellt das in der
+            # Simulation als fremdes Entfernen auf, und es wird abgebrochen.
+            basis = rel[:-(len(kernel_variante(rel)) + 1)] if kernel_variante(rel) else ""
+            namen = [vorsilbe + rel for vorsilbe in _KERNEL_BEGLEITER]
+            if basis:
+                namen += [f"linux-headers-{basis}-common", f"linux-headers-{basis}"]
+            for name in namen:
+                if name in menge and _KERNEL_PAKET.match(name) and name not in pakete:
+                    pakete.append(name)
+        if not pakete:
+            sink.write("Kernel aufraeumen: keine passenden Pakete gefunden.")
+            return
+        sink.write(f"Kernel aufraeumen: entferne {', '.join(entfernen)}.")
+        scode, sout = run(
+            ["apt-get", "-s", "-o", "Debug::NoLocking=true", "purge"] + pakete,
+            timeout=600)
+        if scode != 0:
+            letzte = " / ".join(sout.strip().splitlines()[-3:])
+            sink.write(f"Kernel aufraeumen abgebrochen: Simulation "
+                       f"fehlgeschlagen (Code {scode}): {letzte}")
+            return
+        fremd = []
+        for zeile in sout.splitlines():
+            teile = zeile.split()
+            if len(teile) >= 2 and teile[0] in ("Remv", "Purg") \
+                    and teile[1] not in pakete:
+                fremd.append(teile[1])
+        if fremd:
+            sink.write("Kernel aufraeumen abgebrochen: die Simulation wuerde "
+                       f"auch entfernen: {', '.join(fremd)}.")
+            return
+        # 'env' statt Shell, damit DEBIAN_FRONTEND ohne sh -c gesetzt wird.
+        pcode = run_streaming(
+            ["env", "DEBIAN_FRONTEND=noninteractive",
+             "apt-get", "-y", "purge"] + pakete,
+            sink, timeout=1800)
+        if pcode == 0:
+            sink.write(f"Kernel aufraeumen: entfernt {', '.join(entfernen)}.")
+        else:
+            sink.write(f"Kernel aufraeumen fehlgeschlagen (Code {pcode}).")
+    except Exception as exc:  # noqa: BLE001
+        sink.write(f"Kernel aufraeumen fehlgeschlagen: {exc}")
+
+
 # Klartext fuer die Oberflaeche und die Auftragsausgabe
 REBOOT_REASON_TEXT = {
     "windows_update": "Windows Update",
@@ -1876,15 +2066,27 @@ def scan_linux() -> list[dict]:
         return scan_zypper()
 
     if mgr == "apt":
-        run(["apt-get", "update", "-qq"], timeout=600)
+        ucode, uout = run(["apt-get", "update", "-qq"], timeout=600)
+        if ucode != 0:
+            # Nur eine Warnung: eine einzelne unerreichbare Quelle (etwa
+            # die Proxmox-Enterprise-Quelle ohne Abo, 401) macht sonst
+            # jeden Scan zum Fehler, obwohl die uebrigen Quellen gelesen
+            # wurden. Massgeblich ist der Code der Simulation unten.
+            log(f"apt-get update meldet Code {ucode}: "
+                f"{' / '.join(uout.strip().splitlines()[-3:])}", err=True)
         # Muss denselben Modus simulieren, den patch_linux spaeter ausfuehrt.
         # Sonst zeigt der Scan Pakete an, die der Patchlauf nicht anfasst.
+        # Ohne Shell und ohne Pipe: mit 'grep' am Ende ging der Code von
+        # apt-get verloren, und ein Fehler sah aus wie "0 Updates".
         verb = apt_upgrade_verb()
         code, out = run(
-            ["sh", "-c",
-             f"apt-get -s -o Debug::NoLocking=true {verb} | grep '^Inst '"],
+            ["apt-get", "-s", "-o", "Debug::NoLocking=true"] + verb.split(),
             timeout=600,
         )
+        if code != 0:
+            letzte = " / ".join(out.strip().splitlines()[-5:])
+            raise RuntimeError(
+                f"apt-Simulation fehlgeschlagen (Code {code}): {letzte}")
         for line in out.splitlines():
             treffer = apt_inst_zeile(line)
             if not treffer:
@@ -2455,6 +2657,10 @@ def handle_job(job: dict):
 
             sink.write("")
             sink.write("Installation abgeschlossen.", progress="Pruefe Neustartbedarf")
+
+            if (not IS_WINDOWS and ok is True
+                    and params.get("kernel_aufraeumen") is True):
+                kernel_aufraeumen(sink)
 
             reasons = reboot_reasons()
             strong = [r for r in reasons if r not in WEAK_REBOOT_REASONS]
@@ -3099,9 +3305,44 @@ def install_holen() -> tuple[dict, bytes]:
     return daten, msi
 
 
+# Uninstall-Eintraege des Agenten. Das MSI heisst "CO-37 Agent"
+# (packaging/build_msi.py, Product Name); gesucht wird in beiden Zweigen,
+# damit auch ein 32-Bit-Eintrag gefunden wird.
+_MSI_FASSUNGEN_PS = (
+    "$z = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',\n"
+    "       'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')\n"
+    "$v = @(Get-ItemProperty -Path $z -ErrorAction SilentlyContinue |\n"
+    "  Where-Object { $_.DisplayName -eq 'CO-37 Agent' } |\n"
+    "  ForEach-Object { [string]$_.DisplayVersion })\n"
+    "ConvertTo-Json -Compress -InputObject $v\n")
+
+
+def installierte_msi_fassungen() -> Optional[list]:
+    """
+    Fassungen aller installierten CO-37-Agent-Produkte laut Registry,
+    aufsteigend sortiert. None heisst: nicht lesbar oder Unfug - dann
+    entscheidet der Rueckfall. Mehr als ein Eintrag bedeutet zwei Produkte
+    (gleiche Fassung mit anderem ProductCode, K1).
+    """
+    code, out = powershell(_MSI_FASSUNGEN_PS, timeout=60)
+    zeile = next((z.strip() for z in reversed(out.splitlines())
+                  if z.strip().startswith("[")), "")
+    if code != 0 or not zeile:
+        return None
+    try:
+        werte = json.loads(zeile)
+    except ValueError:
+        return None
+    if not isinstance(werte, list) \
+            or not all(isinstance(w, str) and _IW_VERSION.fullmatch(w) for w in werte):
+        return None
+    return sorted(werte, key=_fassung)
+
+
 def installierte_paketversion(wurzel: Optional[Path] = None) -> Optional[str]:
     """
-    Die Fassung des installierten MSI - aus laufzeit.json, NICHT aus
+    Die Fassung des installierten MSI - aus der Registry (Uninstall-Eintrag,
+    K1), sonst aus laufzeit.json; NICHT aus
     AGENT_VERSION. Nach einer Selbstaktualisierung traegt agent.py schon
     die neue Nummer, das MSI darunter noch die alte (am 2026-11-28 auf dem
     Testhost: agent.py 0.51.7, MSI 0.51.2). Ein Vergleich gegen
@@ -3109,7 +3350,11 @@ def installierte_paketversion(wurzel: Optional[Path] = None) -> Optional[str]:
     Paket fremder ProductVersion versuchen.
 
     None heisst unbekannt (laufzeit.json gibt es erst seit 0.51.3).
+    Bei zwei Eintraegen gilt die hoehere Fassung.
     """
+    fassungen = installierte_msi_fassungen()
+    if fassungen:
+        return fassungen[-1]
     wurzel = Path(wurzel) if wurzel else Path(__file__).resolve().parent
     try:
         roh = json.loads((wurzel / LAUFZEIT_LISTE).read_text(encoding="utf-8"))
@@ -3124,14 +3369,23 @@ def _fassung(text: str) -> tuple:
 
 
 def install_art(erklaerung: dict, installiert: Optional[str],
-                stand: Optional[dict], laufzeit: Optional[dict]) -> str:
+                stand: Optional[dict], laufzeit: Optional[dict],
+                agent_version: str = AGENT_VERSION) -> str:
     """
     upgrade (hoehere Version), reparatur (gleiche Version, Stand weicht ab)
     oder aktuell (nichts zu tun - Schutz gegen Schleifen). Eine niedrigere
     Version als die installierte ist ValueError: auch ein echt signiertes
     altes Paket wird nicht eingespielt.
+
+    Ebenso ein Paket, das aelter ist als der laufende Agent (K4): das MSI
+    bringt agent.py in seiner eigenen Fassung mit, und nach einer
+    Selbstaktualisierung ist agent.py weiter als das MSI darunter.
     """
     neu = erklaerung["version"]
+    if _IW_VERSION.fullmatch(agent_version or "") \
+            and _fassung(neu) < _fassung(agent_version):
+        raise ValueError(f"Paket {neu} ist aelter als der laufende Agent "
+                         f"{agent_version}")
     if installiert is None or _fassung(neu) > _fassung(installiert):
         return "upgrade"
     if _fassung(neu) < _fassung(installiert):
@@ -3149,13 +3403,34 @@ def install_art(erklaerung: dict, installiert: Optional[str],
 # und Start austauschen. Gemessen am 2026-11-28 (M2): ein von SYSTEM
 # angelegter Ordner hier gehoert den Administratoren, schreiben duerfen
 # nur TrustedInstaller, SYSTEM und Administratoren.
-INSTALL_ORDNER = r"C:\Program Files\CO37\installation"
+def install_ordner() -> str:
+    """
+    Der Ablageordner, abgeleitet aus %ProgramFiles% - nicht fest auf C:.
+    Liegt das System anders, scheiterte sonst schon das Anlegen (N5,
+    Durchsicht 2026-12-02). Als Windows-Pfad gebaut, auch beim Testen
+    unter Linux.
+    """
+    return ntpath.join(os.environ.get("ProgramFiles") or r"C:\Program Files",
+                       "CO37", "installation")
+
 AUFGABE_INSTALL = "CO37Installation"
 # Laeuft die Aufgabe laenger, haengt msiexec: sie wird beendet, der Auftrag
 # scheitert. Gemessen dauert eine Reparatur unter einer Minute; die Frist
 # liegt unter JOB_MAX_RUNTIME (30 min) des Servers.
 INSTALL_FRIST = 20 * 60
-_MSIEXEC = r"C:\Windows\System32\msiexec.exe"
+# Neustartmarke nach 3010 bei unlesbarer Startzeit: nach 7 Tagen verfallen.
+NEUSTARTMARKE_FRIST = 7 * 86400
+def msiexec_programm() -> str:
+    """
+    msiexec aus dem Systemverzeichnis, wie die uebrigen Werkzeuge (N5).
+    Findet _sys32 die Datei nicht, liefert es den nackten Namen - die
+    SYSTEM-Aufgabe loeste ihn dann ueber PATH auf. Auf Windows wird das
+    abgelehnt (Review M2).
+    """
+    programm = _sys32("msiexec.exe")
+    if IS_WINDOWS and not ntpath.isabs(programm):
+        raise ValueError("msiexec.exe nicht im Systemverzeichnis gefunden")
+    return programm
 _SID_DARF_SCHREIBEN = {
     "S-1-5-18",                                                        # SYSTEM
     "S-1-5-32-544",                                                    # Administratoren
@@ -3178,16 +3453,35 @@ def msiexec_befehl(art: str, version: str) -> str:
     msiexec keine Eigenschaften, REBOOT=ReallySuppress kommt nicht an, und
     der Host startet neu - am 2026-11-28 auf dem Testhost passiert.
     """
+    return f'"{msiexec_programm()}" {msiexec_argumente(art, version)}'
+
+
+def msiexec_argumente(art: str, version: str) -> str:
+    """Die Argumente zu msiexec_befehl(), fuer die Aktion der Aufgabe."""
     if not _IW_VERSION.fullmatch(version or ""):
         raise ValueError("Version hat nicht die Form x.y.z")
-    paket = rf'"{INSTALL_ORDNER}\co37-agent-{version}.msi"'
-    protokoll = rf'/L*v "{INSTALL_ORDNER}\msiexec.log"'
+    ordner = install_ordner()
+    paket = f'"{ntpath.join(ordner, f"co37-agent-{version}.msi")}"'
+    protokoll = f'/L*v "{ntpath.join(ordner, "msiexec.log")}"'
     if art == "upgrade":
-        return f'"{_MSIEXEC}" /i {paket} /qn REBOOT=ReallySuppress {protokoll}'
+        return f'/i {paket} /qn REBOOT=ReallySuppress {protokoll}'
     if art == "reparatur":
-        return (f'"{_MSIEXEC}" /i {paket} REINSTALL=ALL REINSTALLMODE=a '
+        return (f'/i {paket} REINSTALL=ALL REINSTALLMODE=a '
                 f'/qn REBOOT=ReallySuppress {protokoll}')
     raise ValueError(f"Unbekannte Art: {art}")
+
+
+# PowerShell nimmt neben ' auch die typografischen Hochkommata als
+# Begrenzer einer Zeichenkette (Review M1).
+_PS_HOCHKOMMATA = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+
+
+def powershell_text(wert: str) -> str:
+    """Ein Wert als PowerShell-Zeichenkette in Hochkommata, jedes Hochkomma verdoppelt."""
+    text = str(wert)
+    for zeichen in _PS_HOCHKOMMATA:
+        text = text.replace(zeichen, zeichen * 2)
+    return "'" + text + "'"
 
 
 def acl_auswerten(daten) -> tuple[bool, str]:
@@ -3259,8 +3553,10 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
     Wirft ValueError, ohne etwas zurueckzulassen, wenn ein Schritt scheitert.
     """
     version = erklaerung["version"]
-    befehl = msiexec_befehl(art, version)
-    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    argumente = msiexec_argumente(art, version)
+    # Vor dem ersten Schreiben: scheitert es hier, bleibt nichts zurueck.
+    programm = msiexec_programm()
+    ziel = Path(ziel) if ziel else Path(install_ordner())
     if not ziel.is_symlink():
         ziel.mkdir(exist_ok=True)
     ok, grund = ziel_sicher(ziel)
@@ -3269,34 +3565,65 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
     name = f"co37-agent-{version}.msi"
     for alt in ziel.glob("co37-agent-*.msi"):
         if alt.name != name:
-            alt.unlink()
+            # Ein gesperrtes Altpaket (Virenscanner, Installer-Dienst) stoert
+            # msiexec nicht - es hat einen anderen Namen. Es darf die neue
+            # Installation nicht aufhalten (Review I1). Ein gesperrtes Paket
+            # GLEICHEN Namens laesst dagegen das Ersetzen unten scheitern,
+            # und der Auftrag bricht zu Recht ab.
+            try:
+                alt.unlink()
+            except OSError as exc:
+                log(f"{alt.name} nicht entfernt: {exc}", err=True)
     _schreibe_ersetzend(ziel / name, msi)
     _schreibe_ersetzend(ziel / "auftrag.json", json.dumps({
         "job_id": int(job_id), "art": art, "version": version,
         "python": erklaerung["python"], "pakete": erklaerung["pakete"],
         "angelegt": time.time(), "boot": boot_time()}).encode("utf-8"))
     (ziel / "msiexec.log").unlink(missing_ok=True)
-    schtasks = _sys32("schtasks.exe")
-    code, out = run([schtasks, "/Create", "/TN", AUFGABE_INSTALL, "/SC", "ONCE",
-                     "/ST", "00:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
-                     "/TR", befehl], timeout=60)
-    if code != 0:
+    # Register-ScheduledTask statt schtasks (N1, Durchsicht 2026-12-02):
+    # schtasks setzt "nur bei Netzbetrieb starten" und "bei Akku beenden",
+    # ohne Schalter dagegen - auf dem Testhost gemessen. Ein Laptop auf
+    # Akku haette nie installiert, und ein gezogener Stecker haette msiexec
+    # mittendrin beendet. Alles im Skript ist fest oder ueber
+    # powershell_text() gequotet; Programm und Argumente haengen nur an
+    # der geprueften Version.
+    skript = (
+        f"$a = New-ScheduledTaskAction -Execute {powershell_text(programm)} "
+        f"-Argument {powershell_text(argumente)}\n"
+        "$p = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount "
+        "-RunLevel Highest\n"
+        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries "
+        "-DontStopIfGoingOnBatteries\n"
+        f"Register-ScheduledTask -TaskName '{AUFGABE_INSTALL}' -TaskPath '\\' "
+        "-Action $a -Principal $p -Settings $s -Force -ErrorAction Stop | Out-Null\n"
+        f"Start-ScheduledTask -TaskName '{AUFGABE_INSTALL}' -TaskPath '\\' "
+        "-ErrorAction Stop\n"
+        "'CO37-AUFGABE-OK'\n")
+    code, out = powershell(skript, timeout=60)
+    if code != 0 or "CO37-AUFGABE-OK" not in out:
         _install_aufraeumen(ziel)
-        raise ValueError(f"Aufgabe nicht angelegt: {out.strip()[-200:]}")
-    code, out = run([schtasks, "/Run", "/TN", AUFGABE_INSTALL], timeout=60)
-    if code != 0:
-        _install_aufraeumen(ziel)
-        raise ValueError(f"Aufgabe nicht gestartet: {out.strip()[-200:]}")
+        raise ValueError(f"Aufgabe nicht angelegt oder gestartet: {out.strip()[-200:]}")
 
 
 def _install_aufraeumen(ziel: Path, aufgabe: bool = True):
+    """
+    Aufgabe und Dateien einer Installation entfernen.
+
+    Die Markierung zuerst: sie entscheidet beim naechsten Start, ob noch
+    ein Abschluss aussteht. Ein gesperrtes MSI (Virenscanner, der
+    Installer-Dienst haelt es noch) darf weder den Bericht verhindern noch
+    die Markierung liegen lassen (N2, Durchsicht 2026-12-02) - es bleibt
+    liegen und wird beim naechsten Start ersetzt.
+    """
     if aufgabe:
         run([_sys32("schtasks.exe"), "/Delete", "/TN", AUFGABE_INSTALL, "/F"], timeout=60)
-    for pfad in list(ziel.glob("co37-agent-*.msi")) + [ziel / "auftrag.json"]:
+    for pfad in [ziel / "auftrag.json"] + list(ziel.glob("co37-agent-*.msi")):
         try:
             pfad.unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            log(f"{pfad.name} nicht entfernt: {exc}", err=True)
 
 
 def aufgabe_zustand() -> tuple[str, Optional[int]]:
@@ -3360,7 +3687,7 @@ def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
     INSTALL_FRIST wird sie beendet und der Auftrag scheitert. Ist der
     Zustand nicht lesbar, geschieht nichts.
     """
-    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    ziel = Path(ziel) if ziel else Path(install_ordner())
     marke = ziel / "auftrag.json"
     if marke.is_symlink() or not marke.is_file():
         return None
@@ -3407,14 +3734,25 @@ def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
         status, neustart = "done", True
         ergebnis_daten = {"art": auftrag.get("art"), "version": auftrag.get("version"),
                           "hinweis": "Neustart ausstehend"}
-        _schreibe_ersetzend(ziel / "neustart-ausstehend.json",
-                            json.dumps({"boot": boot_time()}).encode("utf-8"))
+        try:
+            _schreibe_ersetzend(ziel / "neustart-ausstehend.json",
+                                json.dumps({"boot": boot_time()}).encode("utf-8"))
+        except OSError as exc:
+            # Ohne Marke fehlt nur der Neustartgrund co37_install; der
+            # Bericht selbst ist richtig und geht raus.
+            log(f"Neustartmarke nicht geschrieben: {exc}", err=True)
     elif ergebnis in (0, 3010):
         # 3010 nach einem Neustart: die Dateien sind ersetzt, der Stand
         # ist pruefbar, eine Neustartmarke waere falsch.
         stand = bundled_stand() or {}
         laufzeit = laufzeit_pruefen() or {}
-        if (stand.get("python") == auftrag.get("python")
+        fassungen = installierte_msi_fassungen()
+        if fassungen is not None and fassungen != [auftrag.get("version")]:
+            # Registry lesbar, aber nicht genau ein Produkt in der Fassung
+            # des Auftrags: alte Fassung geblieben oder zwei Produkte (K1).
+            fehler = (f"Registry meldet {', '.join(fassungen) or 'kein Produkt'} "
+                      f"statt {auftrag.get('version')}. Ende des Protokolls:\n{ende}")
+        elif (stand.get("python") == auftrag.get("python")
                 and stand.get("packages") == auftrag.get("pakete")
                 and laufzeit.get("zustand") == "ok"):
             status = "done"
@@ -3435,9 +3773,11 @@ def install_neustart_grund(ziel: Optional[Path] = None) -> Optional[str]:
     """
     "co37_install", solange ein install mit 3010 auf den Neustart wartet.
     Die Marke traegt den Systemstart, bei dem sie entstand; nach einem
-    Neustart wird sie entfernt. Unbekannte Startzeit (0.0) laesst sie stehen.
+    Neustart wird sie entfernt. Ist eine der Startzeiten unbekannt, verfaellt
+    sie nach NEUSTARTMARKE_FRIST ueber ihre Aenderungszeit (K2) - sonst
+    bliebe der Grund bei einer dauerhaft unlesbaren Startzeit fuer immer.
     """
-    ziel = Path(ziel) if ziel else Path(INSTALL_ORDNER)
+    ziel = Path(ziel) if ziel else Path(install_ordner())
     marke = ziel / "neustart-ausstehend.json"
     if marke.is_symlink() or not marke.is_file():
         return None
@@ -3449,6 +3789,14 @@ def install_neustart_grund(ziel: Optional[Path] = None) -> Optional[str]:
     if jetzt and damals and abs(jetzt - damals) > 120:
         marke.unlink(missing_ok=True)
         return None
+    if not (jetzt and damals):
+        try:
+            alt = time.time() - marke.stat().st_mtime > NEUSTARTMARKE_FRIST
+        except OSError:
+            alt = False
+        if alt:
+            marke.unlink(missing_ok=True)
+            return None
     return "co37_install"
 
 def self_update() -> tuple[bool, str, bool]:
@@ -3611,6 +3959,7 @@ def main():
                 "os_version": platform.platform(),
                 "ip_address": local_ip(),
                 "agent_version": own_version(),
+                "kernel_aufraeumen_moeglich": kernel_faehigkeit_gemerkt(),
                 "reboot_required": bool(
                     set(_hb_reasons := reboot_reasons()) - WEAK_REBOOT_REASONS),
                 "reboot_reasons": _hb_reasons,

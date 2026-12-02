@@ -223,7 +223,7 @@ _optional = {
     for name, kl in _lesemodelle.items()
 }
 check("HostRead hat nicht nur optionale Felder",
-      0 < len(_optional["HostRead"]) < 15, sorted(_optional["HostRead"]))
+      0 < len(_optional["HostRead"]) < 20, sorted(_optional["HostRead"]))
 check("patch_days ist in HostRead NICHT optional",
       "patch_days" not in _optional["HostRead"])
 check("patch_time ist in HostRead optional",
@@ -753,4 +753,5 @@ check("und der Testbereich ebenfalls nicht",
            if a.get("name") == "Eingabegrenzen"])
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

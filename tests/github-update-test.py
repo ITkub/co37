@@ -254,4 +254,5 @@ check("Haken 'automatisch suchen' wird gespeichert und gelesen",
       cfg.get("auto") is True, cfg)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

@@ -271,4 +271,5 @@ check("Dc01 kommt nicht neben dc01", not _geht_durch("Dc01"))
 check("ein anderer Name geht weiterhin durch", _geht_durch("dc02"))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 sys.exit(1 if fails else 0)

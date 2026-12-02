@@ -321,4 +321,5 @@ check("und hinterlaesst keine Kennung", "last_report_id" not in params,
       params)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

@@ -29,6 +29,30 @@ TRUNCATED = "\n--- Protokoll gekuerzt, Obergrenze erreicht ---\n"
 MAX_AGE_DAYS = 30
 
 
+# Bereinigung im laufenden Betrieb. Vorher lief prune() nur beim Start -
+# auf einem Server, der monatelang durchlaeuft, griff die Aufbewahrung
+# damit nie. Gleiches Muster wie beim Pruefprotokoll (audit()): beim
+# Schreiben nachsehen, ob der letzte Lauf lange genug her ist.
+PRUNE_INTERVAL = 86400
+_letzte_bereinigung: Optional[float] = None
+
+
+def _bereinigen_falls_faellig() -> None:
+    global _letzte_bereinigung
+    jetzt = time.monotonic()
+    if (_letzte_bereinigung is not None
+            and jetzt - _letzte_bereinigung < PRUNE_INTERVAL):
+        return
+    # Zeitpunkt VOR dem Lauf setzen - sonst versucht es eine scheiternde
+    # Bereinigung bei jedem einzelnen Schreiben erneut.
+    _letzte_bereinigung = jetzt
+    try:
+        prune()
+    except Exception:  # noqa: BLE001 - Schreiben darf daran nicht scheitern
+        logging.getLogger(__name__).exception(
+            "Auftragsprotokolle konnten nicht bereinigt werden")
+
+
 def _path(job_id: int) -> Path:
     return LOG_DIR / f"{job_id}.log"
 
@@ -38,6 +62,7 @@ def append(job_id: int, text: str) -> dict:
     if not text:
         return {"size": size(job_id), "truncated": False}
 
+    _bereinigen_falls_faellig()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     path = _path(job_id)
     current = path.stat().st_size if path.exists() else 0
@@ -98,7 +123,7 @@ def delete(job_id: int):
 
 
 def prune(max_age_days: int = MAX_AGE_DAYS) -> int:
-    """Entfernt alte Protokolle. Wird beim Start aufgerufen."""
+    """Entfernt alte Protokolle. Beim Start und alle 24 Stunden beim Schreiben."""
     if not LOG_DIR.is_dir():
         return 0
     cutoff = time.time() - max_age_days * 86400

@@ -714,6 +714,18 @@ VERSIONIERT = (".exe", ".dll", ".pyd")
 DATEI_VERSION = "65535.0.0.0"
 
 
+def nutzlast_ziel_pruefen(ziel: Path) -> None:
+    """
+    --nur-nutzlast nimmt nur einen leeren oder noch nicht vorhandenen
+    Ordner an. nutzlast_bauen() raeumt sein Ziel vorher komplett ab - mit
+    einem versehentlich angegebenen "." oder dem Benutzerordner war das ein
+    stilles Loeschen (N3, Durchsicht 2026-12-02).
+    """
+    if ziel.is_symlink() or (ziel.exists() and (not ziel.is_dir() or any(ziel.iterdir()))):
+        raise SystemExit(f"{ziel} ist nicht leer - --nur-nutzlast braucht einen "
+                         "leeren oder neuen Ordner, nichts wurde geloescht.")
+
+
 def nutzlast_bauen(work: Path) -> dict[str, str]:
     """
     Legt unter work/python die Laufzeit an, die das MSI mitliefert:
@@ -1271,6 +1283,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
 
     if args.nur_nutzlast:
+        nutzlast_ziel_pruefen(Path(args.nur_nutzlast))
         fassungen = nutzlast_bauen(Path(args.nur_nutzlast))
         print(f"Nutzlast unter {args.nur_nutzlast}: Python {PY_VERSION}, "
               f"{len(fassungen)} Bibliotheken")

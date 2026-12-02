@@ -894,4 +894,5 @@ code, _ = call("/api/v1/me", hdr=adm)
 check("und die Sitzung gilt danach weiter", code == 200, code)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

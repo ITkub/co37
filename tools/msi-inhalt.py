@@ -49,6 +49,7 @@ Administratorrechte und ohne Zusatzwerkzeug (gemessen am 2026-11-28).
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -381,19 +382,24 @@ def pruefe_msi(msi: Path, agent_py: Path,
     if meldungen:
         return meldungen, tab_version
 
+    # Auszug und Referenz sind zusammen mehrere 10 MB; sie bleiben nicht im
+    # Temp-Ordner des Signierrechners liegen, auch im Fehlerfall nicht (N4).
     arbeit = Path(tempfile.mkdtemp(prefix="co37-msi-"))
-    auszug, referenz = arbeit / "auszug", arbeit / "referenz"
-    auszug.mkdir()
     try:
-        version = _auszug(msi, auszug, arbeit / "auszug.log")
-    except ValueError as exc:
-        return [str(exc)], tab_version
-    if version != tab_version:
-        return [f"Version im Auszug {version or '?'}, in den Tabellen {tab_version}"], tab_version
-    fehler = _referenz_bauen(referenz)
-    if fehler:
-        return [fehler], version
-    return vergleiche(auszug, referenz, agent_py, release_key), version
+        auszug, referenz = arbeit / "auszug", arbeit / "referenz"
+        auszug.mkdir()
+        try:
+            version = _auszug(msi, auszug, arbeit / "auszug.log")
+        except ValueError as exc:
+            return [str(exc)], tab_version
+        if version != tab_version:
+            return [f"Version im Auszug {version or '?'}, in den Tabellen {tab_version}"], tab_version
+        fehler = _referenz_bauen(referenz)
+        if fehler:
+            return [fehler], version
+        return vergleiche(auszug, referenz, agent_py, release_key), version
+    finally:
+        shutil.rmtree(arbeit, ignore_errors=True)
 
 
 def _auszug(msi: Path, ziel: Path, protokoll: Path) -> str:

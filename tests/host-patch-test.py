@@ -80,4 +80,5 @@ check("gueltiges patch_grace_hours bleibt erhalten",
       code == 200 and res.get("patch_grace_hours") == 1, (code, res.get("patch_grace_hours")))
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

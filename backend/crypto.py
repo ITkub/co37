@@ -63,9 +63,14 @@ def decrypt(value: str) -> str:
     if not value:
         return ""
     if not value.startswith(_PREFIX):
-        # Sollte nicht vorkommen - waere ein Klartext-Altbestand.
-        logger.warning("Unverschluesselter Wert in der Datenbank gefunden.")
-        return value
+        # Klartext wird nicht mehr gelesen. Vorher kam er hier still durch -
+        # zusammen mit encrypt(), das praefigierte Werte unveraendert
+        # zurueckgibt, ein Weg, wie Klartext in die Spalte kommt und beim
+        # Lesen nicht auffaellt. Altbestaende stellt der Start einmal um
+        # (main.klartext_verschluesseln). Der Wert selbst steht nie im Log.
+        logger.error("Unverschluesselter Wert in einem Geheimfeld - wird "
+                     "nicht gelesen.")
+        return ""
     try:
         return _fernet().decrypt(value[len(_PREFIX):].encode()).decode()
     except CryptoNotConfigured:

@@ -9,6 +9,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 
+from sqlalchemy import text
 from sqlmodel import Column, Field, JSON, SQLModel
 
 from utctime import UTCDateTime, utcnow
@@ -129,6 +130,22 @@ class Host(SQLModel, table=True):
     # Feld bei jedem Host leer, und ein Scan an dieser Stelle hiesse,
     # dass die ganze Anlage gleichzeitig scannt.
     last_boot: Optional[datetime] = Field(default=None, sa_column=Column(UTCDateTime))
+    # Alte Kernel nach dem Patchen aufraeumen (nur Linux/apt). None heisst
+    # "nie gesetzt": erst dann wird beim ersten Melden der Faehigkeit die
+    # Vorgabe uebernommen. Ein gesetzter Wert wird nie ueberschrieben.
+    kernel_aufraeumen: Optional[bool] = Field(default=None)
+    # Vom Agenten gemeldet: kann er auf diesem Host aufraeumen? None =
+    # noch nie gemeldet (aelterer Agent, Windows).
+    kernel_aufraeumen_moeglich: Optional[bool] = Field(default=None)
+    # Die letzte Pruefung (Scan-Auftrag) ist fehlgeschlagen. Der Wert in
+    # updates_available stammt dann noch von einer frueheren Pruefung und
+    # sagt nichts ueber den jetzigen Stand. Zurueck auf False geht es nur
+    # mit einem neuen Pruefergebnis.
+    # server_default: der Umbau (F-71) legt die Spalte als NOT NULL an. Ohne
+    # DEFAULT in der Tabelle scheiterte jedes INSERT einer aelteren Fassung,
+    # die die Spalte nicht kennt (Rueckschritt) - die Anmeldung gaebe 500.
+    pruefung_fehlgeschlagen: bool = Field(
+        default=False, sa_column_kwargs={"server_default": text("0")})
     updates_available: int = Field(default=0)
     security_updates: int = Field(default=0)
     reboot_required: bool = Field(default=False)

@@ -315,4 +315,5 @@ check("eine Anlage ohne Einstellung hat die Weiterleitung aus",
 srv_udp.shutdown()
 srv_tcp.shutdown()
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

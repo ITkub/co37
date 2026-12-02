@@ -151,4 +151,5 @@ code, text = auftrag(hid_a, job_type="scan", params={})
 check("letzte Meldung vor 1 Min: scan -> 200", code == 200, (code, text))
 
 print(f"\n{fails} Fehler" if fails else "\nalle bestanden")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

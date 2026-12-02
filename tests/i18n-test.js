@@ -453,4 +453,5 @@ console.log("\n=== Watcher und Paketbau liefern Schluessel ===");
 }
 
 console.log(`\nFehler: ${fails}`);
+console.log("Reihe vollstaendig");
 process.exit(fails ? 1 : 0);

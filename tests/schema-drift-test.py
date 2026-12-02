@@ -65,18 +65,24 @@ def check(label, ok, extra=""):
 # Zeichenkette: die Spaltenliste steht damit einmal da, und wenn das
 # Modell eine Pflichtspalte dazubekommt, faellt genau eine Stelle um -
 # nicht fuenf, von denen man vier uebersieht.
-def host_einfuegen(conn, hostname, token="h", sortierung=0):
-    conn.execute(text(
+def host_einfuegen(conn, hostname, token="h", sortierung=0,
+                   ohne_pruefung=False):
+    sql = (
         "INSERT INTO host (hostname, agent_token_hash, approval_state, "
         "status, last_seen_secure, updates_available, security_updates, "
         "reboot_required, updates_require_reboot, downtime_minutes, "
         "checkmk_downtime_all, auto_reboot, patch_enabled, "
         "patch_auto_reboot, patch_grace_hours, patch_followup_left, "
         "sort_order, created_at, tags, reboot_reasons, checkmk_hosts, "
-        "patch_days, bundled) "
+        "patch_days, bundled, pruefung_fehlgeschlagen) "
         "VALUES (:h, :t, 'approved', 'ok', 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, "
-        "4, 0, :s, '2026-01-01 00:00:00', '[]', '[]', '[]', '[]', '{}')"),
-        {"h": hostname, "t": token, "s": sortierung})
+        "4, 0, :s, '2026-01-01 00:00:00', '[]', '[]', '[]', '[]', '{}', 0)")
+    if ohne_pruefung:
+        # Wie die Fassung vor Schema 27 einfuegt: die Spalte fehlt in der
+        # Spaltenliste und im Wertepaar.
+        sql = sql.replace(", pruefung_fehlgeschlagen)", ")")
+        sql = sql.replace("'{}', 0)", "'{}')")
+    conn.execute(text(sql), {"h": hostname, "t": token, "s": sortierung})
 
 
 def frische_db(name: str):
@@ -955,5 +961,41 @@ check("und die Bereichsspalten lassen kein NULL mehr zu",
       not any(spalte_nullable(motor22, "area", sp) for sp in AREA_SPALTEN),
       {sp: spalte_nullable(motor22, "area", sp) for sp in AREA_SPALTEN})
 
+# ======================================================================
+# host.pruefung_fehlgeschlagen braucht einen DEFAULT (Schema 27)
+# ======================================================================
+# Der Umbau (F-71) legt die Tabelle aus dem Modell neu an. Ohne DEFAULT
+# stuende die Spalte danach als NOT NULL ohne Vorgabe da, und eine
+# aeltere Fassung, die sie nicht kennt, koennte keinen Host mehr
+# einfuegen (Rueckschritt, 500 bei der Anmeldung eines Agenten).
+print("--- pruefung_fehlgeschlagen hat einen DEFAULT ---")
+
+
+def _host_sql(motor_x):
+    with motor_x.connect() as conn:
+        return conn.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='host'")).scalar()
+
+
+for _bez, _m in (("frische Datenbank", frische_db("pruef-frisch.db")),
+                 ("gewachsene Datenbank nach dem Umbau", motor_u)):
+    check(f"{_bez}: Tabelle host traegt DEFAULT 0 an der Spalte",
+          any("pruefung_fehlgeschlagen BOOLEAN" in z and "DEFAULT 0" in z
+              for z in _host_sql(_m).split("\n")),
+          [z for z in _host_sql(_m).split("\n") if "pruefung" in z])
+    try:
+        with _m.begin() as conn:
+            host_einfuegen(conn, "OHNE-PRUEFUNG", "ohne-hash", 9,
+                           ohne_pruefung=True)
+            _wert = conn.execute(text(
+                "SELECT pruefung_fehlgeschlagen FROM host "
+                "WHERE hostname='OHNE-PRUEFUNG'")).scalar()
+        _ok = _wert == 0
+    except Exception as e:  # noqa: BLE001
+        _wert, _ok = repr(e)[:120], False
+    check(f"{_bez}: INSERT ohne die Spalte gelingt und ergibt 0", _ok, _wert)
+
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

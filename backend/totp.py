@@ -131,6 +131,12 @@ def passt(geheimnis: str, eingabe: str,
     Bei sechs Stellen ist das kaum ausnutzbar, aber es kostet nichts,
     es richtig zu machen.
     """
+    # Ohne Geheimnis passt nichts. decrypt() liefert "" fuer einen
+    # unlesbaren Wert, und HMAC mit leerem Schluessel ergibt einen
+    # vorhersagbaren Code - wer ihn kennt, haette sonst mit Passwort und
+    # Sitzung den zweiten Faktor abschalten koennen.
+    if not geheimnis:
+        return None
     eingabe = (eingabe or "").strip().replace(" ", "")
     if not eingabe.isdigit() or len(eingabe) != STELLEN:
         return None

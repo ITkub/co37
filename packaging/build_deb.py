@@ -92,10 +92,15 @@ fi
 exit 0
 """
 
+# Bei purge nur die eigene Konfiguration loeschen, nicht /etc/co37 als
+# Ganzes. Agent und Backend teilen sich den Ordner, dort liegt auch die
+# backend.env des Servers - ein rm -rf nahm sie mit. Der Ordner selbst
+# geht nur, wenn er danach leer ist. Das RPM laesst ihn ohnehin stehen.
 POSTRM = r"""#!/bin/sh
 set -e
 if [ "$1" = "purge" ]; then
-    rm -rf /etc/co37
+    rm -f /etc/co37/agent.conf
+    rmdir /etc/co37 2>/dev/null || true
 fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true

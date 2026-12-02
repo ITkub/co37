@@ -319,4 +319,5 @@ check("insbesondere steht dort keine Nachlaufzeit 'None'",
       "None" not in (jl2.error or ""), jl2.error)
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

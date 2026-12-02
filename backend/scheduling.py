@@ -381,6 +381,22 @@ def job_vom_server_abbrechen(job: Job, now: datetime, grund: str) -> None:
 # und boot_time.
 
 
+def _ketten_bereich(session: Session, host: Host) -> Optional[int]:
+    """
+    source_area_id des Patchlaufs, der die laufende Nachschlag-Kette
+    eroeffnet hat: der juengste Patch-Auftrag des Hosts, der selbst kein
+    Nachschlag ist. None, wenn er keinen Bereich trug.
+    """
+    for job in session.exec(
+            select(Job).where(Job.host_id == host.id, Job.job_type == JobType.patch)
+            .order_by(Job.created_at.desc(), Job.id.desc()).limit(20)).all():
+        params = job.params or {}
+        if not params.get("followup"):
+            bereich = params.get("source_area_id")
+            return bereich if isinstance(bereich, int) else None
+    return None
+
+
 def patch_auftraege_planen(session: Session, host: Host, payload) -> None:
     """
     Legt faellige Patch-Auftraege an: Nachschlag, eigener Zeitplan,
@@ -414,15 +430,25 @@ def patch_auftraege_planen(session: Session, host: Host, payload) -> None:
             session.add(host)
         elif not patch_job_open():
             host.patch_followup_left -= 1
+            params = {
+                "scheduled": True,
+                "followup": True,
+                "reboot_if_needed": host.patch_auto_reboot,
+                "downtime_minutes": host.downtime_minutes,
+            }
+            # Hat ein Bereichslauf die Kette eroeffnet, gilt fuer die Downtime
+            # auch beim Nachschlag die Verknuepfung des Bereichs - wie beim
+            # Eroeffner. Eroeffnete der eigene Zeitplan des Hosts sie, bleibt
+            # es bei der des Hosts: sonst setzte der Nachschlag eine Downtime,
+            # wo der erste Neustart derselben Kette keine hatte (abschliessende
+            # Pruefung Release B, I1).
+            bereich = _ketten_bereich(session, host)
+            if bereich is not None:
+                params["source_area_id"] = bereich
             session.add(Job(
                 host_id=host.id,
                 job_type=JobType.patch,
-                params={
-                    "scheduled": True,
-                    "followup": True,
-                    "reboot_if_needed": host.patch_auto_reboot,
-                    "downtime_minutes": host.downtime_minutes,
-                },
+                params=params,
                 expires_at=utcnow() + JOB_MAX_WAIT,
             ))
             host.last_patch_run = utcnow()

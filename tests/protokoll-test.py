@@ -417,4 +417,5 @@ check("ohne Archivziel wird wie bisher geloescht", entfernt3 == 1, entfernt3)
 
 
 print(f"\nFehler: {fails}")
+print("Reihe vollstaendig")
 raise SystemExit(1 if fails else 0)

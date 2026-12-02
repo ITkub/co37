@@ -30,9 +30,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field as PydField, PlainSerializer
+from pydantic import BaseModel, Field as PydField, PlainSerializer, field_validator
 from typing_extensions import Annotated
-from sqlalchemy import delete, event, func, or_
+from sqlalchemy import delete, event, func, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -296,7 +296,24 @@ async def lifespan(app: FastAPI):
         print(f"Agent-Ausrollen konnte nicht gestartet werden: {exc}", flush=True)
 
     try:
+        with Session(engine) as session:
+            umgestellt = klartext_verschluesseln(session)
+            session.commit()
+        if umgestellt:
+            print(f"{umgestellt} Geheimfeld(er) von Klartext auf "
+                  f"verschluesselt umgestellt", flush=True)
+        elif not is_configured():
+            print("CO37_SECRET_KEY fehlt - Geheimfelder nicht geprueft",
+                  flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Geheimfelder konnten nicht umgestellt werden: {exc}",
+              flush=True)
+
+    try:
         removed = joblog.prune()
+        # Gerade bereinigt - das erste Schreiben danach muss es nicht
+        # gleich noch einmal tun.
+        joblog._letzte_bereinigung = time.monotonic()
         if removed:
             print(f"{removed} alte Auftragsprotokolle entfernt", flush=True)
     except Exception:  # noqa: BLE001
@@ -1902,24 +1919,43 @@ def consume_install_token(candidate: str, session: Session,
     """
     if not candidate:
         return False
-    row = session.exec(
-        select(InstallToken).where(InstallToken.token_hash == hash_token(candidate))
-    ).first()
-    if not row:
+    h = hash_token(candidate)
+    now = utcnow()
+
+    # Erst lesen, ob es das Token ueberhaupt gibt. Die Route ist offen -
+    # ohne diese Abfrage erzeugte jedes erfundene Token ein UPDATE samt
+    # commit, also Schreiblast auf die Datenbank. Fuer die Zaehlung selbst
+    # zaehlt dieser Blick nicht; die Bedingung steht im UPDATE.
+    if not session.exec(select(InstallToken.id)
+                        .where(InstallToken.token_hash == h)).first():
         return False
 
-    now = utcnow()
-    if ensure_utc(row.expires_at) <= now or row.uses >= row.max_uses:
+    # Pruefen und Zaehlen in EINER Anweisung. Vorher wurde erst gelesen,
+    # dann hochgezaehlt - gleichzeitige Abrufe sahen alle denselben alten
+    # Stand, und ein Token fuer drei Abrufe liess sich zwanzigmal nutzen.
+    # Die Bedingung im UPDATE wirkt in der Datenbank, also auch ueber
+    # mehrere Arbeitsprozesse hinweg.
+    getroffen = session.exec(
+        update(InstallToken)
+        .where(InstallToken.token_hash == h,
+               InstallToken.uses < InstallToken.max_uses,
+               InstallToken.expires_at > now)
+        .values(uses=InstallToken.uses + 1, last_used_at=now,
+                last_used_ip=client_ip(request))
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    session.commit()
+    if getroffen == 1:
+        return True
+
+    # Nicht gezaehlt: unbekannt, abgelaufen oder aufgebraucht. Die beiden
+    # letzten werden geloescht, damit die Tabelle nicht waechst.
+    row = session.exec(
+        select(InstallToken).where(InstallToken.token_hash == h)).first()
+    if row and (ensure_utc(row.expires_at) <= now or row.uses >= row.max_uses):
         session.delete(row)
         session.commit()
-        return False
-
-    row.uses += 1
-    row.last_used_at = now
-    row.last_used_ip = client_ip(request)
-    session.add(row)
-    session.commit()
-    return True
+    return False
 
 
 def require_admin(who: Principal = Depends(require_login)) -> Principal:
@@ -1984,6 +2020,53 @@ def require_approved(host: Host) -> Host:
 # ======================================================================
 # Checkmk-Zugang
 # ======================================================================
+def checkmk_eingerichtet(session: Session) -> bool:
+    """
+    Ob Checkmk eingerichtet ist: URL, Site, Benutzer und Secret liegen vor.
+
+    Bewusst ohne Entschluesseln. get_checkmk() liefert auch dann None, wenn
+    das Secret nicht lesbar ist - das ist eine Stoerung, kein "ohne
+    Checkmk". Wer beides verwechselt, blendet die Downtime aus oder startet
+    ohne sie neu, obwohl Checkmk eingerichtet ist.
+    """
+    return all(_setting(session, k) for k in
+               ("cmk_url", "cmk_site", "cmk_user", "cmk_secret"))
+
+
+def klartext_verschluesseln(session: Session) -> int:
+    """
+    Stellt Klartext-Altbestaende in Geheimfeldern auf verschluesselt um.
+
+    decrypt() liest seit Release B keinen Klartext mehr. Damit ein Secret
+    aus der Zeit vor der Verschluesselung dabei nicht verloren geht, laeuft
+    das hier einmal beim Start: Checkmk-Secret und TOTP-Geheimnisse der
+    Konten. Ohne CO37_SECRET_KEY bleibt alles, wie es ist.
+
+    Je umgestelltem Wert ein Eintrag im Pruefprotokoll - mit Feld und
+    Konto, nie mit dem Wert. Kein commit; das macht der Aufrufer.
+    Gibt die Zahl der umgestellten Werte zurueck.
+    """
+    if not is_configured():
+        return 0
+    anzahl = 0
+    row = session.get(Setting, "cmk_secret")
+    if row and row.value and not row.value.startswith("enc:v1:"):
+        row.value = encrypt(row.value)
+        session.add(row)
+        audit(session, "system", "crypto.klartext_verschluesselt",
+              "Checkmk-Secret")
+        anzahl += 1
+    for user in session.exec(
+            select(User).where(User.totp_secret.is_not(None))).all():
+        if user.totp_secret and not user.totp_secret.startswith("enc:v1:"):
+            user.totp_secret = encrypt(user.totp_secret)
+            session.add(user)
+            audit(session, "system", "crypto.klartext_verschluesselt",
+                  f"TOTP-Geheimnis von {user.username}")
+            anzahl += 1
+    return anzahl
+
+
 def get_checkmk(session: Session) -> Optional[CheckmkClient]:
     url = _setting(session, "cmk_url")
     site = _setting(session, "cmk_site")
@@ -2196,6 +2279,7 @@ class HostPatch(BaseModel):
     patch_time: Optional[Text] = None
     patch_auto_reboot: Optional[bool] = None
     patch_grace_hours: Optional[MengeFeld] = None
+    kernel_aufraeumen: Optional[bool] = None
 
 
 class HostOrder(BaseModel):
@@ -2283,6 +2367,16 @@ class HostRead(BaseModel):
     patch_time: Optional[str] = None
     patch_auto_reboot: bool = False
     patch_grace_hours: int = 4
+    # None in der Datenbank ("nie gesetzt") wird hier als aus ausgegeben.
+    kernel_aufraeumen: bool = False
+    kernel_aufraeumen_moeglich: Optional[bool] = None
+    pruefung_fehlgeschlagen: bool = False
+
+    @field_validator("kernel_aufraeumen", mode="before")
+    @classmethod
+    def _kernel_nie_gesetzt_ist_aus(cls, wert):
+        return bool(wert)
+
     last_patch_run: Optional[UtcDT] = None
     next_patch_run: Optional[UtcDT] = None
     patch_followup_left: int = 0
@@ -2535,6 +2629,9 @@ class AgentHeartbeat(BaseModel):
     # Updates und keinen ausstehenden Neustart mehr. Der Typ wird deshalb
     # erst in bundled_sauber() geprueft, zusammen mit allem anderen.
     bundled: Any = None
+    # Kann der Agent auf diesem Host alte Kernel aufraeumen? Aeltere
+    # Agents und Windows senden das Feld nicht.
+    kernel_aufraeumen_moeglich: Optional[bool] = None
 
 
 # ----------------------------------------------------------------------
@@ -3419,6 +3516,17 @@ def agent_heartbeat(
     host.reboot_reasons = kurze_gruende(payload.reboot_reasons)
     host.status = HostStatus.online
     host.last_seen = utcnow()
+
+    # Faehigkeit zum Kernel-Aufraeumen. Fehlt das Feld (aelterer Agent),
+    # bleibt der gespeicherte Wert stehen - ein Agent, der nichts meldet,
+    # widerruft nichts. Die Vorgabe gilt nur, solange der Schalter nie
+    # gesetzt wurde (None): ein Host, den jemand bewusst ausgeschaltet
+    # hat, wird beim Wiederkehren der Faehigkeit nicht wieder eingeschaltet.
+    if payload.kernel_aufraeumen_moeglich is not None:
+        host.kernel_aufraeumen_moeglich = payload.kernel_aufraeumen_moeglich
+        if payload.kernel_aufraeumen_moeglich and host.kernel_aufraeumen is None:
+            host.kernel_aufraeumen = (
+                _setting(session, "kernel_aufraeumen_vorgabe", "false") == "true")
     session.add(host)
 
     if host.approval_state == ApprovalState.approved:
@@ -3509,7 +3617,14 @@ def agent_heartbeat(
         job.delivered += 1
         job.last_delivered_at = now
         session.add(job)
-        out.append({"id": job.id, "type": job.job_type.value, "params": job.params or {}})
+        # Eine KOPIE: der Schalter gilt zum Zeitpunkt der Auslieferung und
+        # darf nicht in job.params landen, sonst bliebe der Wert von damals
+        # bei einer Wiederzustellung stehen.
+        params = dict(job.params or {})
+        if job.job_type == JobType.patch:
+            params["kernel_aufraeumen"] = bool(
+                host.kernel_aufraeumen and host.kernel_aufraeumen_moeglich)
+        out.append({"id": job.id, "type": job.job_type.value, "params": params})
 
     # Solange Auftraege anstehen, haeufiger nachfragen. Ein Auftrag zieht
     # meist weitere nach (Patch -> Nachlauf-Scan -> Neustart).
@@ -3581,6 +3696,8 @@ def agent_scan_result(
     # ein separat uebertragener Wert koennte hier stehenbleiben.
     host.updates_require_reboot = will_need_reboot
     host.last_scan = utcnow()
+    # Ein Ergebnis liegt vor: eine fruehere Fehlmeldung ist erledigt.
+    host.pruefung_fehlgeschlagen = False
     session.add(host)
     session.commit()
     # 'truncated' sagt dem Agenten, dass nicht alles angekommen ist -
@@ -3684,12 +3801,22 @@ async def agent_pre_reboot(
     # hat der Bereich seine eigene. Area und Host tragen dieselben
     # Feldnamen (checkmk_hosts, checkmk_downtime_all), has_downtime_target()
     # und downtime_targets() lesen nur diese, unabhaengig vom Typ.
+    #
+    # Hat der Bereich kein Ziel, springt beim Bereichslauf der Host selbst
+    # ein - sonst liefe ein Neustart ohne Downtime, obwohl eine Verknuepfung
+    # da ist. Ein Nachschlag aus einer Kette, die ein Bereichslauf eroeffnet
+    # hat, traegt dessen source_area_id (scheduling.patch_auftraege_planen).
     dt_source = host
+    ersatz = None
     area_id = job.params.get("source_area_id")
     if area_id:
         area = session.get(Area, area_id)
         if area:
             dt_source = area
+            ersatz = host
+    if (ersatz is not None and not has_downtime_target(dt_source)
+            and has_downtime_target(ersatz)):
+        dt_source = ersatz
 
     def deny(reason: str):
         job.log = (job.log or "") + f"\nNeustart nicht freigegeben: {reason}"
@@ -3716,6 +3843,34 @@ async def agent_pre_reboot(
                 "reason": "Downtime wurde bewusst uebersprungen"}
 
     minutes = int(job.params.get("downtime_minutes", host.downtime_minutes))
+    cmk = get_checkmk(session)
+
+    # Neustart nach Richtlinie (Patch aus dem Zeitplan von Host oder
+    # Bereich, Nachschlag, "Jetzt patchen"): gibt es kein Checkmk oder kein
+    # Ziel fuer die Downtime, wird ohne Downtime neu gestartet. Sonst
+    # startete ein Host ohne Checkmk nach einem Patch nie neu - und Hosts
+    # einer Testumgebung stehen oft gar nicht in Checkmk. Neustarts von
+    # Hand ('manual') bleiben aussen vor: dort entscheidet der Haken im
+    # Dialog. 'manual' setzt nur das Backend (ERLAUBTE_PARAMS), ein
+    # Aufrufer kommt hier also nicht hinein.
+    # Ist ein Ziel verknuepft, gilt weiter: scheitert die Downtime,
+    # unterbleibt der Neustart.
+    #
+    # "Nicht angebunden" heisst: nicht eingerichtet. Ist Checkmk
+    # eingerichtet, der Zugang aber unlesbar (Schluessel gewechselt,
+    # Klartext-Rest), liefert get_checkmk() ebenfalls None - dann wird
+    # nicht still ohne Downtime neu gestartet, sondern abgelehnt.
+    if not manual and cmk is None and checkmk_eingerichtet(session):
+        return deny("Checkmk eingerichtet, Zugang nicht nutzbar - "
+                    "Neustart unterbunden")
+    if not manual and (cmk is None or not has_downtime_target(dt_source)):
+        grund = ("kein Checkmk angebunden" if cmk is None
+                 else "keine Checkmk-Verknuepfung")
+        job.log = (job.log or "") + f"\nNeustart ohne Downtime ({grund})"
+        session.add(job)
+        session.commit()
+        return {"approved": True, "downtime_set": False,
+                "reason": f"Neustart nach Richtlinie: {grund}"}
 
     if not has_downtime_target(dt_source):
         if not job.params.get("allow_without_downtime", False):
@@ -3726,7 +3881,6 @@ async def agent_pre_reboot(
         return {"approved": True, "downtime_set": False,
                 "reason": "Keine Checkmk-Verknuepfung"}
 
-    cmk = get_checkmk(session)
     if not cmk:
         if not job.params.get("allow_without_downtime", False):
             return deny("Checkmk nicht konfiguriert - Neustart unterbunden")
@@ -3859,6 +4013,24 @@ async def agent_report(
     if payload.reboot_required is not None:
         host.reboot_required = payload.reboot_required
         session.add(host)
+
+    # Eine fehlgeschlagene Pruefung am Host vermerken. Nur Scan-Auftraege:
+    # ein gescheiterter Patch sagt nichts darueber, ob der Bestand stimmt.
+    # Zurueck setzt nur /agent/scan-result. Eine doppelte Meldung kommt
+    # nicht bis hierher (Dublettenpruefung oben), und das Setzen waere
+    # ohnehin idempotent.
+    #
+    # Nur wenn der Scan NACH dem letzten Pruefergebnis lief. Der Agent
+    # puffert Berichte; die Fehlmeldung eines aelteren Scans kann nach
+    # einem neueren, erfolgreichen Ergebnis eintreffen und die Markierung
+    # bis zum naechsten Scan stehen lassen. Massgeblich ist der Beginn des
+    # Laufs (started_at, sonst created_at) und nicht der Zeitpunkt dieser
+    # Meldung - der ist bei einem gepufferten Bericht gerade der falsche.
+    if job.job_type == JobType.scan and payload.state == JobState.failed:
+        lief_ab = job.started_at or job.created_at
+        if host.last_scan is None or lief_ab is None or lief_ab > host.last_scan:
+            host.pruefung_fehlgeschlagen = True
+            session.add(host)
 
     # Patch-Lauf, der in einen Neustart muendet: Nachschlag vormerken.
     # Erst nach dem Start liegen die kumulativ nachgelegten Updates
@@ -4384,6 +4556,56 @@ def set_rollout(payload: RollConfig, session: Session = Depends(get_session)):
     return get_rollout(session)
 
 
+class KernelAufraeumenSchalter(BaseModel):
+    an: bool
+
+
+def kernel_aufraeumen_stand(session: Session) -> dict:
+    # "faehig" sind freigegebene Hosts, deren Agent gemeldet hat, dass er
+    # aufraeumen kann. Ohne faehigen Host ist "an" false, nicht true.
+    faehige = [
+        h for h in session.exec(
+            select(Host).where(Host.approval_state == ApprovalState.approved)
+            .order_by(Host.hostname)
+        ).all() if h.kernel_aufraeumen_moeglich is True
+    ]
+    aus = [h.hostname for h in faehige if h.kernel_aufraeumen is not True]
+    return {
+        "an": bool(faehige) and not aus,
+        "faehig": len(faehige),
+        "eingeschaltet": len(faehige) - len(aus),
+        "aus": aus,
+        "vorgabe": _setting(session, "kernel_aufraeumen_vorgabe", "false") == "true",
+    }
+
+
+@app.get("/api/v1/kernel-aufraeumen", dependencies=[Depends(require_admin)])
+def get_kernel_aufraeumen(session: Session = Depends(get_session)):
+    return kernel_aufraeumen_stand(session)
+
+
+@app.post("/api/v1/kernel-aufraeumen")
+def set_kernel_aufraeumen(payload: KernelAufraeumenSchalter, request: Request,
+                          who: Principal = Depends(require_admin),
+                          session: Session = Depends(get_session)):
+    # Schaltet alle faehigen Hosts und merkt sich den Wert als Vorgabe fuer
+    # Hosts, die erst spaeter faehig melden. Auch Hosts ohne Freigabe: die
+    # Vorgabe erreicht sie schon mit dem ersten Heartbeat, ein wartender
+    # Host stuende sonst nach "alle aus" auf an und raeumte nach der
+    # Freigabe doch auf. Nur die Anzeige zaehlt freigegebene Hosts.
+    anzahl = 0
+    for h in session.exec(select(Host)).all():
+        if h.kernel_aufraeumen_moeglich is True:
+            h.kernel_aufraeumen = payload.an
+            session.add(h)
+            anzahl += 1
+    _set(session, "kernel_aufraeumen_vorgabe", "true" if payload.an else "false")
+    audit(session, who.name, "kernel_aufraeumen.alle",
+          f"{'an' if payload.an else 'aus'} fuer {anzahl} Host(s)", request)
+    session.commit()
+    return kernel_aufraeumen_stand(session)
+
+
 @app.post("/api/v1/agent-rollout/start", dependencies=[Depends(require_admin)])
 def start_rollout(session: Session = Depends(get_session)):
     return start_agent_rollout(session, manual=True)
@@ -4455,14 +4677,16 @@ def set_host_order(payload: HostOrder, session: Session = Depends(get_session)):
     return {"ok": True, "count": pos}
 
 
-@app.patch("/api/v1/hosts/{host_id}", response_model=HostRead,
-           dependencies=[Depends(require_admin)])
+@app.patch("/api/v1/hosts/{host_id}", response_model=HostRead)
 def update_host(
-    host_id: Kennung, payload: HostPatch, session: Session = Depends(get_session)
+    host_id: Kennung, payload: HostPatch, request: Request,
+    who: Principal = Depends(require_admin),
+    session: Session = Depends(get_session),
 ):
     host = session.get(Host, host_id)
     if not host:
         raise HTTPException(404, "Host nicht gefunden")
+    kernel_vorher = host.kernel_aufraeumen
     patch_anwenden(host, payload, NULL_HOST, straffen=("display_name",))
     if host.downtime_minutes < 1:
         host.downtime_minutes = 30
@@ -4472,6 +4696,15 @@ def update_host(
     # zurueckgesetzt zu werden. Gefunden bei derselben Zeile im Bereichs-Code.
     if host.patch_grace_hours is not None and host.patch_grace_hours < 1:
         host.patch_grace_hours = 4
+    # Nur der Kernel-Schalter wird protokolliert (Spec "Rechte und
+    # Protokoll"), die uebrigen Hostfelder wie bisher nicht.
+    # Nur eine tatsaechliche Aenderung - die Oberflaeche schickt das Feld
+    # bei jedem Speichern mit.
+    if ("kernel_aufraeumen" in payload.model_fields_set
+            and bool(host.kernel_aufraeumen) != bool(kernel_vorher)):
+        audit(session, who.name, "host.kernel_aufraeumen",
+              f"{host.hostname}: {'an' if host.kernel_aufraeumen else 'aus'}",
+              request)
     session.add(host)
     session.commit()
     session.refresh(host)
@@ -4889,6 +5122,11 @@ def install_rollout(payload: InstallRollout, request: Request,
     return {"pilot": pilot.hostname, "offen": len(offen)}
 
 
+# Wie lange der Rest einer Staffelung auf Hosts wartet, die nicht
+# erreichbar sind oder abgewiesen werden (N7, Mike 2026-12-02: 24 Stunden).
+INSTALL_REST_FRIST = 24 * 3600
+
+
 def _install_roll_weiter(session: Session, host) -> None:
     """
     Fuehrt die Staffelung des Installationswegs fort - je Heartbeat fuer
@@ -4909,13 +5147,16 @@ def _install_roll_weiter(session: Session, host) -> None:
 
     if zustand == "pilot" and host.id == stand.get("pilot"):
         try:
-            begin = ensure_utc(datetime.fromisoformat(stand.get("begin", "")))
-        except ValueError:
+            begin = ensure_utc(datetime.fromisoformat(stand.get("begin") or ""))
+        except (TypeError, ValueError):
             begin = jetzt
         letzter = session.exec(select(Job).where(
             Job.host_id == host.id, Job.job_type == JobType.install,
             Job.created_at >= begin).order_by(Job.created_at.desc())).first()
-        if letzter is not None and letzter.state == JobState.failed:
+        # Abgebrochen (z. B. verfallen) zaehlt wie gescheitert (N7) - sonst
+        # blieb die Staffelung fuer immer im Zustand "pilot".
+        if letzter is not None and letzter.state in (JobState.failed,
+                                                     JobState.cancelled):
             stand["zustand"] = "failed"
             _install_roll_schreiben(session, stand)
             return
@@ -4928,17 +5169,66 @@ def _install_roll_weiter(session: Session, host) -> None:
                 return
             try:
                 erstmals = ensure_utc(datetime.fromisoformat(seit))
-            except ValueError:
+            except (TypeError, ValueError):
                 erstmals = jetzt
             if (jetzt - erstmals).total_seconds() / 60 >= PILOT_BESTAETIGUNG_MINUTEN:
                 stand["zustand"] = "rest" if stand.get("offen") else "done"
                 stand["pilot_seit"] = ""
+                stand["rest_seit"] = jetzt.isoformat()
                 _install_roll_schreiben(session, stand)
             return
         if stand.get("pilot_seit"):
             stand["pilot_seit"] = ""
             _install_roll_schreiben(session, stand)
         return
+
+    # Ein Host, der 24 Stunden nach dem Beginn des Rests noch offen ist
+    # (offline, immer wieder abgewiesen), faellt heraus (N7). Geprueft bei
+    # jedem Heartbeat irgendeines Hosts - ein Host, der nie wiederkommt,
+    # meldet sich ja gerade nicht selbst.
+    if zustand == "rest":
+        try:
+            rest_seit = ensure_utc(datetime.fromisoformat(stand.get("rest_seit") or ""))
+        except (TypeError, ValueError):
+            stand["rest_seit"] = jetzt.isoformat()
+            _install_roll_schreiben(session, stand)
+            rest_seit = jetzt
+        if (jetzt - rest_seit).total_seconds() >= INSTALL_REST_FRIST and stand.get("offen"):
+            stand["ausgelassen"] = sorted(set(stand.get("ausgelassen") or [])
+                                          | set(stand["offen"]))
+            stand["offen"] = []
+            stand["zustand"] = "done"
+            _install_roll_schreiben(session, stand)
+            # Sichtbar machen, wer ohne Installation geblieben ist - mit
+            # Namen, eine Nummer sagt im Betrieb niemandem etwas (Review M6).
+            namen = []
+            for hid in stand["ausgelassen"]:
+                h = session.get(Host, hid)
+                namen.append(h.hostname if h else f"#{hid}")
+            audit(session, "system", "install.rollout_ausgelassen",
+                  kurz(", ".join(namen) + " nach 24 Stunden ohne Installation "
+                       "aus der Staffelung genommen", AUDIT_DETAIL_MAX))
+            return
+
+    # Ein Pilot, der sich nie wieder meldet, haelt die Staffelung sonst fuer
+    # immer in der Pilotphase - sein eigener Zweig laeuft nur bei seinem
+    # eigenen Heartbeat (Review M5). Nach derselben Frist wie beim Rest
+    # endet sie als gescheitert.
+    if zustand == "pilot" and host.id != stand.get("pilot"):
+        try:
+            begin = ensure_utc(datetime.fromisoformat(stand.get("begin") or ""))
+        except (TypeError, ValueError):
+            stand["begin"] = jetzt.isoformat()
+            _install_roll_schreiben(session, stand)
+            begin = jetzt
+        if (jetzt - begin).total_seconds() >= INSTALL_REST_FRIST:
+            stand["zustand"] = "failed"
+            _install_roll_schreiben(session, stand)
+            pilot = session.get(Host, stand.get("pilot"))
+            audit(session, "system", "install.rollout_pilot_stumm",
+                  f"Pilot {pilot.hostname if pilot else stand.get('pilot')} hat "
+                  "sich 24 Stunden nicht gemeldet - Staffelung beendet")
+            return
 
     if zustand == "rest" and host.id in (stand.get("offen") or []):
         grund = install_ablehnung(host, _install_system(), session)
@@ -5405,6 +5695,23 @@ async def set_checkmk_config(
             "CO37_SECRET_KEY ist nicht gesetzt. Das Automation-Secret "
             "wird nicht im Klartext gespeichert.",
         )
+
+    # Leere URL heisst: Checkmk trennen. Es gibt keinen eigenen Knopf
+    # dafuer - wer die Adresse leert und speichert, will keins mehr.
+    # Keine Verbindungspruefung, Site/Benutzer/Secret der Anfrage werden
+    # nicht beachtet. Die Verknuepfungen an Hosts und Bereichen bleiben
+    # stehen; sie sind ohne Anbindung nur unsichtbar und nach erneutem
+    # Verbinden wieder da.
+    if not payload.url.strip():
+        for key in ("cmk_url", "cmk_site", "cmk_user", "cmk_secret",
+                    "cmk_verify_ssl"):
+            row = session.get(Setting, key)
+            if row:
+                session.delete(row)
+        audit(session, who.name, "checkmk.getrennt",
+              "Checkmk-Anbindung entfernt", request)
+        session.commit()
+        return {"configured": False}
 
     secret = payload.secret
     if not secret:
@@ -6419,6 +6726,13 @@ def whoami(who: Principal = Depends(require_login),
         # es nur darum, niemandem einen Knopf hinzustellen, der dann 403
         # liefert.
         "may_reboot": who.may_reboot,
+        # Ob ein Checkmk angebunden ist (URL, Site, Benutzer, Secret
+        # hinterlegt) - fuer jede Rolle, weil auch ein Benutzer mit
+        # Neustart-Recht den Downtime-Haken sieht. Nur fuer die Anzeige;
+        # /checkmk/status bleibt den Administratoren vorbehalten.
+        # Eingerichtet, nicht "gerade nutzbar": bei unlesbarem Secret
+        # bleibt der Downtime-Haken sichtbar, der Server lehnt dann ab.
+        "checkmk_angebunden": checkmk_eingerichtet(session),
         "must_change_password": bool(
             who.user.must_change_password if who.user else False),
         # Damit die Oberflaeche im Reiter Konto den richtigen Block zeigt:
@@ -6976,7 +7290,8 @@ def totp_off(payload: TotpOffIn, request: Request,
         session.commit()
         raise HTTPException(403, "Passwort falsch.")
     geheim = decrypt(user.totp_secret) if user.totp_secret else None
-    if geheim is None or totp.passt(geheim, payload.code) is None:
+    # "" heisst unlesbar - genauso abweisen wie gar keins.
+    if not geheim or totp.passt(geheim, payload.code) is None:
         audit(session, user.username, "totp.disable-failed",
               "Code falsch", request)
         session.commit()
@@ -7355,6 +7670,7 @@ def monitoring(request: Request, x_monitor_token: str = Header(default="")):
             "updates_available": h.updates_available or 0,
             "security_updates": h.security_updates or 0,
             "reboot_required": bool(h.reboot_required),
+            "pruefung_fehlgeschlagen": bool(h.pruefung_fehlgeschlagen),
             "agent_version": h.agent_version or "",
             "outdated": bool(h.agent_version and cur_agent
                              and h.agent_version != cur_agent),
@@ -7378,6 +7694,8 @@ def monitoring(request: Request, x_monitor_token: str = Header(default="")):
                 "updates_total": sum(h.updates_available or 0 for h in approved),
                 "security_total": sum(h.security_updates or 0 for h in approved),
                 "reboot_required": len(reboot_hosts),
+                "pruefung_fehlgeschlagen": sum(
+                    1 for h in approved if h.pruefung_fehlgeschlagen),
                 "agents_outdated": len(outdated),
             },
             "license": {

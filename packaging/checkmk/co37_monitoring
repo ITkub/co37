@@ -97,8 +97,14 @@ def main():
     sec = fl.get("security_total", 0)
     uh = fl.get("updates_hosts", 0)
     st = 2 if sec > 0 else (1 if upd > 0 else 0)
-    line(st, "CO-37 Updates offen",
-         f"{upd} Updates offen ({sec} sicherheitsrelevant) auf {uh} Host(s)",
+    txt = f"{upd} Updates offen ({sec} sicherheitsrelevant) auf {uh} Host(s)"
+    # Fehlgeschlagene Pruefung: mindestens WARN, ohne neuen Dienst. Fehlt das
+    # Feld (aelteres Backend), bleibt alles wie bisher.
+    pf = fl.get("pruefung_fehlgeschlagen") or 0
+    if pf > 0:
+        st = max(st, 1)
+        txt += f" - Pruefung auf {pf} Host(s) fehlgeschlagen"
+    line(st, "CO-37 Updates offen", txt,
          [f"updates={upd}", f"security={sec}", f"hosts={uh}"])
 
     # --- Neustart noetig ---
@@ -196,8 +202,11 @@ def main():
         hu = h.get("updates_available", 0)
         hs = h.get("security_updates", 0)
         st = 2 if hs > 0 else (1 if hu > 0 else 0)
-        line(st, "CO-37 Agent Updates",
-             f"{hu} Updates ({hs} sicherheitsrelevant)",
+        txt = f"{hu} Updates ({hs} sicherheitsrelevant)"
+        if h.get("pruefung_fehlgeschlagen"):
+            st = max(st, 1)
+            txt += " - letzte Pruefung fehlgeschlagen"
+        line(st, "CO-37 Agent Updates", txt,
              [f"updates={hu}", f"security={hs}"])
         line(1 if h.get("reboot_required") else 0, "CO-37 Agent Neustart",
              "Neustart noetig" if h.get("reboot_required")
