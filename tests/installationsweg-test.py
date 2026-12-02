@@ -1072,10 +1072,46 @@ ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
 check("ein Paketordner, der eine Verknuepfung ist, wird abgelehnt",
       not ok and not any((TMP / "w-pkglink" / "woanders").iterdir()), zeilen)
 
+# N6: ohne release_key.pub keine Uebernahme - sonst richtete sich das
+# Backend nach einer ungeprueften Erklaerung, und der Watcher baute kein
+# eigenes MSI mehr.
+root, pkg = watcher_umgebung("ohneschluessel")
+(watcher.BASE / "backend" / "release_key.pub").unlink()
+ok, zeilen = watcher.signiertes_paket_uebernehmen(root, pkg)
+check("ohne release_key.pub: abgelehnt, nichts uebernommen",
+      not ok and not any(pkg.iterdir())
+      and "release_key.pub" in str(zeilen), zeilen)
+
+# K5: ein unerwarteter Fehler bei der Uebernahme bricht nur sie ab
+root, pkg = watcher_umgebung("unerwartet")
+_sha_echt = watcher._sha256_datei
+
+
+def _sha_kaputt(pfad):
+    raise RuntimeError("unerwartet")
+
+
+watcher._sha256_datei = _sha_kaputt
+try:
+    try:
+        zeilen = watcher.signiertes_paket_sicher_uebernehmen(root, pkg)
+        _fehler = None
+    except Exception as exc:  # noqa: BLE001
+        zeilen, _fehler = [], f"{type(exc).__name__}: {exc}"
+finally:
+    watcher._sha256_datei = _sha_echt
+check("unerwarteter Fehler: keine Ausnahme nach aussen, Ablehnung protokolliert",
+      _fehler is None and "unerwartet" in str(zeilen), _fehler or zeilen)
+check("... und nichts halb uebernommen", not any(pkg.iterdir()))
+
 quelle_w = (WURZEL / "update_watcher.py").read_text(encoding="utf-8")
-check("do_update ruft signiertes_paket_uebernehmen() vor build_packages() auf",
-      0 < quelle_w.find("signiertes_paket_uebernehmen(root")
+check("do_update uebernimmt abgesichert, vor build_packages()",
+      0 < quelle_w.find("signiertes_paket_sicher_uebernehmen(root")
       < quelle_w.find("ok, lines = build_packages()", quelle_w.find("def do_update")))
+_nh = quelle_w[quelle_w.find("def signiertes_paket_nachholen"):]
+_nh = _nh[:_nh.find("\ndef ", 10)]
+check("auch das Nachholen beim Start ist abgesichert",
+      "signiertes_paket_sicher_uebernehmen(" in _nh)
 
 for sprache_schluessel in ("pkg.log.signed_msi", "pkg.log.signed_msi_rejected"):
     check(f"Meldung {sprache_schluessel} steht in i18n.js (de und en)",

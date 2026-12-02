@@ -763,16 +763,21 @@ def signiertes_paket_uebernehmen(root: Path,
         daten = ip.lies_erklaerung(roh)
         if daten["datei"] != name or daten["version"] != version:
             raise ValueError("Erklaerung nennt eine andere Fassung")
+        # Ohne Schluessel keine Uebernahme (N6, Durchsicht 2026-12-02).
+        # Vorher wurde dann ungeprueft uebernommen: das Backend richtete
+        # sich nach der Erklaerung, der Watcher baute kein eigenes MSI,
+        # und jeder Agent lehnte ab - ein toter Zustand ohne Hinweis.
         schluessel = BASE / "backend" / "release_key.pub"
-        if schluessel.is_file():
-            import base64
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-                Ed25519PublicKey)
-            text = schluessel.read_text(encoding="ascii").strip()
-            pub = Ed25519PublicKey.from_public_bytes(
-                base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-            ip.pruefe_signatur(roh, (quelle / (name + ".erklaerung.sig"))
-                               .read_text(encoding="ascii"), pub)
+        if not schluessel.is_file():
+            raise ValueError("kein release_key.pub")
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PublicKey)
+        text = schluessel.read_text(encoding="ascii").strip()
+        pub = Ed25519PublicKey.from_public_bytes(
+            base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+        ip.pruefe_signatur(roh, (quelle / (name + ".erklaerung.sig"))
+                           .read_text(encoding="ascii"), pub)
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         return ablehnen(str(exc)[:160])
 
@@ -803,6 +808,24 @@ def signiertes_paket_uebernehmen(root: Path,
     return True, zeilen
 
 
+def signiertes_paket_sicher_uebernehmen(root: Path, pkg_dir: Path) -> list[dict]:
+    """
+    signiertes_paket_uebernehmen(), aber ein unerwarteter Fehler bricht nur
+    die Uebernahme ab, nicht das Update (K5). Danach baut der Watcher wie
+    frueher ein eigenes MSI.
+
+    Hier wird bewusst nichts geloescht: im Paketordner kann schon ein
+    gueltiges Paket derselben Fassung liegen. Eine halbe Kopie entsteht
+    nur in der Kopierschleife, und die raeumt selbst auf; die Erklaerung
+    kommt dort zuletzt, und ohne sie gilt ein MSI nicht als signiert.
+    """
+    try:
+        return signiertes_paket_uebernehmen(root, pkg_dir)[1]
+    except Exception as exc:  # noqa: BLE001 - Update darf daran nicht scheitern
+        return [eintrag("pkg.log.signed_msi_rejected",
+                        grund=f"unerwarteter Fehler: {exc}"[:160])]
+
+
 def signiertes_paket_nachholen() -> list[dict]:
     """
     Beim Start: hat noch der ALTE Watcher das Update ausgefuehrt, kennt er
@@ -820,8 +843,7 @@ def signiertes_paket_nachholen() -> list[dict]:
         return []
     if not (BASE / "packaging" / "agent-pakete").is_dir():
         return []
-    _, zeilen = signiertes_paket_uebernehmen(BASE, pkg_dir)
-    return zeilen
+    return signiertes_paket_sicher_uebernehmen(BASE, pkg_dir)
 
 
 def _sha256_datei(pfad: Path) -> str:
@@ -1113,7 +1135,7 @@ def do_update():
         self_changed = swap_in_new_code(root)
         # Vor build_packages(): liegt das signierte MSI im Paketordner,
         # baut der Watcher kein eigenes.
-        _, zeilen = signiertes_paket_uebernehmen(root, STATE_DIR / "packages")
+        zeilen = signiertes_paket_sicher_uebernehmen(root, STATE_DIR / "packages")
         for e in zeilen:
             append_eintrag(status, e)
         if self_changed:
