@@ -3349,6 +3349,8 @@ AUFGABE_INSTALL = "CO37Installation"
 # scheitert. Gemessen dauert eine Reparatur unter einer Minute; die Frist
 # liegt unter JOB_MAX_RUNTIME (30 min) des Servers.
 INSTALL_FRIST = 20 * 60
+# Neustartmarke nach 3010 bei unlesbarer Startzeit: nach 7 Tagen verfallen.
+NEUSTARTMARKE_FRIST = 7 * 86400
 def msiexec_programm() -> str:
     """msiexec aus dem Systemverzeichnis, wie die uebrigen Werkzeuge (N5)."""
     return _sys32("msiexec.exe")
@@ -3509,13 +3511,24 @@ def installation_starten(job_id: int, art: str, msi: bytes, erklaerung: dict,
 
 
 def _install_aufraeumen(ziel: Path, aufgabe: bool = True):
+    """
+    Aufgabe und Dateien einer Installation entfernen.
+
+    Die Markierung zuerst: sie entscheidet beim naechsten Start, ob noch
+    ein Abschluss aussteht. Ein gesperrtes MSI (Virenscanner, der
+    Installer-Dienst haelt es noch) darf weder den Bericht verhindern noch
+    die Markierung liegen lassen (N2, Durchsicht 2026-12-02) - es bleibt
+    liegen und wird beim naechsten Start ersetzt.
+    """
     if aufgabe:
         run([_sys32("schtasks.exe"), "/Delete", "/TN", AUFGABE_INSTALL, "/F"], timeout=60)
-    for pfad in list(ziel.glob("co37-agent-*.msi")) + [ziel / "auftrag.json"]:
+    for pfad in [ziel / "auftrag.json"] + list(ziel.glob("co37-agent-*.msi")):
         try:
             pfad.unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            log(f"{pfad.name} nicht entfernt: {exc}", err=True)
 
 
 def aufgabe_zustand() -> tuple[str, Optional[int]]:
@@ -3626,8 +3639,13 @@ def installation_abschliessen(ziel: Optional[Path] = None) -> Optional[dict]:
         status, neustart = "done", True
         ergebnis_daten = {"art": auftrag.get("art"), "version": auftrag.get("version"),
                           "hinweis": "Neustart ausstehend"}
-        _schreibe_ersetzend(ziel / "neustart-ausstehend.json",
-                            json.dumps({"boot": boot_time()}).encode("utf-8"))
+        try:
+            _schreibe_ersetzend(ziel / "neustart-ausstehend.json",
+                                json.dumps({"boot": boot_time()}).encode("utf-8"))
+        except OSError as exc:
+            # Ohne Marke fehlt nur der Neustartgrund co37_install; der
+            # Bericht selbst ist richtig und geht raus.
+            log(f"Neustartmarke nicht geschrieben: {exc}", err=True)
     elif ergebnis in (0, 3010):
         # 3010 nach einem Neustart: die Dateien sind ersetzt, der Stand
         # ist pruefbar, eine Neustartmarke waere falsch.
@@ -3654,7 +3672,9 @@ def install_neustart_grund(ziel: Optional[Path] = None) -> Optional[str]:
     """
     "co37_install", solange ein install mit 3010 auf den Neustart wartet.
     Die Marke traegt den Systemstart, bei dem sie entstand; nach einem
-    Neustart wird sie entfernt. Unbekannte Startzeit (0.0) laesst sie stehen.
+    Neustart wird sie entfernt. Ist eine der Startzeiten unbekannt, verfaellt
+    sie nach NEUSTARTMARKE_FRIST ueber ihre Aenderungszeit (K2) - sonst
+    bliebe der Grund bei einer dauerhaft unlesbaren Startzeit fuer immer.
     """
     ziel = Path(ziel) if ziel else Path(install_ordner())
     marke = ziel / "neustart-ausstehend.json"
@@ -3668,6 +3688,14 @@ def install_neustart_grund(ziel: Optional[Path] = None) -> Optional[str]:
     if jetzt and damals and abs(jetzt - damals) > 120:
         marke.unlink(missing_ok=True)
         return None
+    if not (jetzt and damals):
+        try:
+            alt = time.time() - marke.stat().st_mtime > NEUSTARTMARKE_FRIST
+        except OSError:
+            alt = False
+        if alt:
+            marke.unlink(missing_ok=True)
+            return None
     return "co37_install"
 
 def self_update() -> tuple[bool, str, bool]:

@@ -1920,6 +1920,71 @@ check("nach einem Neustart: kein Grund, Marke entfernt",
       ag.install_neustart_grund(ziel_ag) is None
       and not (ziel_ag / "neustart-ausstehend.json").exists())
 
+# K2: unlesbare Startzeit - die Marke verfaellt nach 7 Tagen
+(ziel_ag / "neustart-ausstehend.json").write_text(_json.dumps({"boot": 1000.0}))
+ag.boot_time = lambda: 0.0
+_m = ziel_ag / "neustart-ausstehend.json"
+_t = time.time() - 6 * 86400
+os.utime(_m, (_t, _t))
+check("Startzeit unlesbar, Marke 6 Tage alt: Grund bleibt",
+      ag.install_neustart_grund(ziel_ag) == "co37_install")
+_t = time.time() - 8 * 86400
+os.utime(_m, (_t, _t))
+check("Startzeit unlesbar, Marke 8 Tage alt: verfallen und entfernt",
+      ag.install_neustart_grund(ziel_ag) is None and not _m.exists())
+ag.boot_time = lambda: 1000.0
+
+# N2: gesperrtes MSI beim Aufraeumen - der Bericht geht trotzdem
+neu_starten()
+aufgabe(ag, "Ready", 0)
+_unlink_echt = Path.unlink
+
+
+def _msi_gesperrt(self, *a, **k):
+    if self.suffix == ".msi":
+        raise PermissionError(13, "Die Datei wird von einem anderen Prozess verwendet")
+    return _unlink_echt(self, *a, **k)
+
+
+Path.unlink = _msi_gesperrt
+try:
+    try:
+        b = ag.installation_abschliessen(ziel_ag) or {}
+        _fehler = None
+    except Exception as exc:  # noqa: BLE001
+        b, _fehler = {}, f"{type(exc).__name__}: {exc}"
+finally:
+    Path.unlink = _unlink_echt
+check("gesperrtes MSI: Bericht wird trotzdem gebildet",
+      _fehler is None and b.get("state") == "done", _fehler or b)
+check("... und die Markierung ist weg (kein zweiter Abschluss)",
+      not (ziel_ag / "auftrag.json").exists())
+
+# N2: Neustartmarke nicht schreibbar - der Bericht geht trotzdem
+neu_starten()
+aufgabe(ag, "Ready", 3010)
+_schreibe_echt = ag._schreibe_ersetzend
+
+
+def _marke_scheitert(pfad, daten):
+    if Path(pfad).name == "neustart-ausstehend.json":
+        raise OSError(28, "Kein Speicherplatz")
+    return _schreibe_echt(pfad, daten)
+
+
+ag._schreibe_ersetzend = _marke_scheitert
+try:
+    try:
+        b = ag.installation_abschliessen(ziel_ag) or {}
+        _fehler = None
+    except Exception as exc:  # noqa: BLE001
+        b, _fehler = {}, f"{type(exc).__name__}: {exc}"
+finally:
+    ag._schreibe_ersetzend = _schreibe_echt
+check("Neustartmarke nicht schreibbar: Bericht done mit Neustart",
+      _fehler is None and b.get("state") == "done" and b.get("reboot_required") is True,
+      _fehler or b)
+
 quelle_a = (WURZEL / "agent" / "agent.py").read_text(encoding="utf-8")
 _hj = quelle_a[quelle_a.find("def handle_job"):]
 _hj = _hj[:_hj.find("\ndef ", 10)]
