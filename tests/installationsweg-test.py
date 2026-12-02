@@ -372,6 +372,46 @@ _spec3 = importlib.util.spec_from_file_location(
 mi = importlib.util.module_from_spec(_spec3)
 _spec3.loader.exec_module(mi)
 
+# N3: --nur-nutzlast loescht keinen fremden Ordner
+_voll = TMP / "nutzlast-voll"
+_voll.mkdir()
+(_voll / "wichtig.txt").write_text("bleibt")
+_r = subprocess.run([sys.executable, str(WURZEL / "packaging" / "build_msi.py"),
+                     "--nur-nutzlast", str(_voll)], capture_output=True, text=True,
+                    timeout=60)
+check("--nur-nutzlast auf einen Ordner mit Inhalt: Abbruch",
+      _r.returncode != 0, (_r.returncode, _r.stdout[-200:], _r.stderr[-200:]))
+check("... und der Inhalt ist noch da", (_voll / "wichtig.txt").exists())
+check("leerer oder neuer Ordner wird angenommen",
+      bm2.nutzlast_ziel_pruefen(TMP / "nutzlast-neu") is None)
+
+# N4: pruefe_msi raeumt sein Arbeitsverzeichnis immer auf
+_mk_echt, _gesehen = mi.tempfile.mkdtemp, []
+
+
+def _mk_merken(*a, **k):
+    pfad = _mk_echt(*a, **k)
+    _gesehen.append(Path(pfad))
+    return pfad
+
+
+_ersatz = {"tabellen_lesen": lambda msi: {"zeilen": {"Property": [["ProductVersion", "0.52.0"]]}},
+           "tabellen_vergleichen": lambda ist, soll, v: [],
+           "_auszug": lambda msi, ziel, prot: (_ for _ in ()).throw(ValueError("msiexec /a scheitert"))}
+_alt = {n: getattr(mi, n) for n in _ersatz}
+mi.tempfile.mkdtemp = _mk_merken
+for n, f in _ersatz.items():
+    setattr(mi, n, f)
+try:
+    _erg = mi.pruefe_msi(TMP / "gibtsnicht.msi", TMP / "a.py", TMP / "k.pub")
+finally:
+    mi.tempfile.mkdtemp = _mk_echt
+    for n, f in _alt.items():
+        setattr(mi, n, f)
+check("pruefe_msi meldet den Fehler", "scheitert" in str(_erg), _erg)
+check("... und hinterlaesst kein Arbeitsverzeichnis",
+      _gesehen and not any(p.exists() for p in _gesehen), _gesehen)
+
 quelle = TMP / "quelle"
 quelle.mkdir()
 agent_py = quelle / "agent.py"
