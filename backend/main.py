@@ -4469,11 +4469,12 @@ def set_kernel_aufraeumen(payload: KernelAufraeumenSchalter, request: Request,
                           who: Principal = Depends(require_admin),
                           session: Session = Depends(get_session)):
     # Schaltet alle faehigen Hosts und merkt sich den Wert als Vorgabe fuer
-    # Hosts, die erst spaeter faehig melden.
+    # Hosts, die erst spaeter faehig melden. Auch Hosts ohne Freigabe: die
+    # Vorgabe erreicht sie schon mit dem ersten Heartbeat, ein wartender
+    # Host stuende sonst nach "alle aus" auf an und raeumte nach der
+    # Freigabe doch auf. Nur die Anzeige zaehlt freigegebene Hosts.
     anzahl = 0
-    for h in session.exec(
-        select(Host).where(Host.approval_state == ApprovalState.approved)
-    ).all():
+    for h in session.exec(select(Host)).all():
         if h.kernel_aufraeumen_moeglich is True:
             h.kernel_aufraeumen = payload.an
             session.add(h)
@@ -4565,6 +4566,7 @@ def update_host(
     host = session.get(Host, host_id)
     if not host:
         raise HTTPException(404, "Host nicht gefunden")
+    kernel_vorher = host.kernel_aufraeumen
     patch_anwenden(host, payload, NULL_HOST, straffen=("display_name",))
     if host.downtime_minutes < 1:
         host.downtime_minutes = 30
@@ -4576,7 +4578,10 @@ def update_host(
         host.patch_grace_hours = 4
     # Nur der Kernel-Schalter wird protokolliert (Spec "Rechte und
     # Protokoll"), die uebrigen Hostfelder wie bisher nicht.
-    if "kernel_aufraeumen" in payload.model_fields_set:
+    # Nur eine tatsaechliche Aenderung - die Oberflaeche schickt das Feld
+    # bei jedem Speichern mit.
+    if ("kernel_aufraeumen" in payload.model_fields_set
+            and bool(host.kernel_aufraeumen) != bool(kernel_vorher)):
         audit(session, who.name, "host.kernel_aufraeumen",
               f"{host.hostname}: {'an' if host.kernel_aufraeumen else 'aus'}",
               request)

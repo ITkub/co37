@@ -214,8 +214,60 @@ check("Pruefprotokoll enthaelt die Aenderung am einzelnen Host",
           and NAMEN[1] in (e.get("detail") or "") for e in protokoll),
       [e for e in protokoll if "kernel" in e.get("action", "")])
 
+# ------------------------------------------------ wartender Host und Sammelschalter
+# Die Vorgabe erreicht auch einen Host ohne Freigabe (der erste Heartbeat
+# genuegt). Der Sammelschalter muss ihn deshalb mitschalten - sonst bliebe
+# er nach "alle aus" an und raeumte nach der Freigabe doch auf.
+def wartender_host(name):
+    code, res = call("/api/v1/agent/enroll", {
+        "hostname": name, "os_type": "linux",
+        "os_version": "Debian 13", "agent_version": "0.52.2"})
+    assert code == 200, (code, res)
+    hid = next(h["id"] for h in call("/api/v1/hosts", hdr=ADM)[1]
+               if h["hostname"] == name)
+    return hid, {"X-Agent-Token": res["agent_token"]}
+
+
+call("/api/v1/kernel-aufraeumen", {"an": True}, hdr=ADM)
+c_id, c_kopf = wartender_host("KERNEL-C-01")
+heartbeat("KERNEL-C-01", c_kopf, kernel_aufraeumen_moeglich=True)
+check("Wartender Host uebernimmt die Vorgabe (an)",
+      host(c_id).get("kernel_aufraeumen") is True, host(c_id).get("kernel_aufraeumen"))
+call("/api/v1/kernel-aufraeumen", {"an": False}, hdr=ADM)
+call(f"/api/v1/hosts/{c_id}/approve", {}, hdr=ADM)
+check("Globales Aus erreicht den wartenden Host (nach Freigabe aus)",
+      host(c_id).get("kernel_aufraeumen") is False, host(c_id).get("kernel_aufraeumen"))
+d_id, d_kopf = wartender_host("KERNEL-D-01")
+heartbeat("KERNEL-D-01", d_kopf, kernel_aufraeumen_moeglich=True)
+check("Wartender Host uebernimmt die Vorgabe (aus)",
+      host(d_id).get("kernel_aufraeumen") is False, host(d_id).get("kernel_aufraeumen"))
+call("/api/v1/kernel-aufraeumen", {"an": True}, hdr=ADM)
+call(f"/api/v1/hosts/{d_id}/approve", {}, hdr=ADM)
+check("Globales An erreicht den wartenden Host (nach Freigabe an)",
+      host(d_id).get("kernel_aufraeumen") is True, host(d_id).get("kernel_aufraeumen"))
+
+# ------------------------------------------------ Protokoll nur bei Aenderung
+def kernel_eintraege(name):
+    return [e for e in call("/api/v1/audit?limit=500", hdr=ADM)[1]
+            if e.get("action") == "host.kernel_aufraeumen"
+            and name in (e.get("detail") or "")]
+
+
+aktuell = host(a_id).get("kernel_aufraeumen")
+vorher = len(kernel_eintraege(NAMEN[0]))
+call(f"/api/v1/hosts/{a_id}", {"kernel_aufraeumen": aktuell}, method="PATCH", hdr=ADM)
+check("Unveraenderter Wert: kein neuer Protokolleintrag",
+      len(kernel_eintraege(NAMEN[0])) == vorher,
+      (vorher, len(kernel_eintraege(NAMEN[0]))))
+call(f"/api/v1/hosts/{a_id}", {"kernel_aufraeumen": not aktuell}, method="PATCH", hdr=ADM)
+nachher = kernel_eintraege(NAMEN[0])
+check("Geaenderter Wert: genau ein neuer Eintrag mit an/aus",
+      len(nachher) == vorher + 1
+      and any((": an" if not aktuell else ": aus") in (e.get("detail") or "")
+              for e in nachher), [e.get("detail") for e in nachher])
+
 # ------------------------------------------------ aufraeumen
-for hid in (a_id, b_id):
+for hid in (a_id, b_id, c_id, d_id):
     call(f"/api/v1/hosts/{hid}", method="DELETE", hdr=ADM)
 users = call("/api/v1/users", hdr=ADM)[1]
 for u in users if isinstance(users, list) else []:
