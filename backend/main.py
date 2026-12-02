@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field as PydField, PlainSerializer, field_validator
 from typing_extensions import Annotated
-from sqlalchemy import delete, event, func, or_
+from sqlalchemy import delete, event, func, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -1902,24 +1902,35 @@ def consume_install_token(candidate: str, session: Session,
     """
     if not candidate:
         return False
-    row = session.exec(
-        select(InstallToken).where(InstallToken.token_hash == hash_token(candidate))
-    ).first()
-    if not row:
-        return False
-
+    h = hash_token(candidate)
     now = utcnow()
-    if ensure_utc(row.expires_at) <= now or row.uses >= row.max_uses:
+
+    # Pruefen und Zaehlen in EINER Anweisung. Vorher wurde erst gelesen,
+    # dann hochgezaehlt - gleichzeitige Abrufe sahen alle denselben alten
+    # Stand, und ein Token fuer drei Abrufe liess sich zwanzigmal nutzen.
+    # Die Bedingung im UPDATE wirkt in der Datenbank, also auch ueber
+    # mehrere Arbeitsprozesse hinweg.
+    getroffen = session.exec(
+        update(InstallToken)
+        .where(InstallToken.token_hash == h,
+               InstallToken.uses < InstallToken.max_uses,
+               InstallToken.expires_at > now)
+        .values(uses=InstallToken.uses + 1, last_used_at=now,
+                last_used_ip=client_ip(request))
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    session.commit()
+    if getroffen == 1:
+        return True
+
+    # Nicht gezaehlt: unbekannt, abgelaufen oder aufgebraucht. Die beiden
+    # letzten werden geloescht, damit die Tabelle nicht waechst.
+    row = session.exec(
+        select(InstallToken).where(InstallToken.token_hash == h)).first()
+    if row and (ensure_utc(row.expires_at) <= now or row.uses >= row.max_uses):
         session.delete(row)
         session.commit()
-        return False
-
-    row.uses += 1
-    row.last_used_at = now
-    row.last_used_ip = client_ip(request)
-    session.add(row)
-    session.commit()
-    return True
+    return False
 
 
 def require_admin(who: Principal = Depends(require_login)) -> Principal:

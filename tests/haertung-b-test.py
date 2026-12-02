@@ -27,6 +27,11 @@ WURZEL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WURZEL / "backend"))
 import checkmk  # noqa: E402
 import joblog  # noqa: E402
+import main  # noqa: E402
+import models  # noqa: E402
+from utctime import utcnow  # noqa: E402
+
+main.SQLModel.metadata.create_all(main.engine)
 
 fails = 0
 
@@ -89,6 +94,69 @@ if isinstance(getattr(joblog, "_letzte_bereinigung", None), float):
     check("nach 24 Stunden wird wieder bereinigt", not drei.exists())
 else:
     check("joblog merkt sich den Zeitpunkt der letzten Bereinigung", False)
+
+
+# ------------------------------------------------------ Installations-Token
+print("--- Installations-Token: atomar zaehlen ---")
+import threading  # noqa: E402
+from datetime import timedelta  # noqa: E402
+
+
+def token_anlegen(klartext, max_uses=3, ablauf=timedelta(hours=1), uses=0):
+    with main.Session(main.engine) as s:
+        s.add(models.InstallToken(token_hash=main.hash_token(klartext),
+                                  expires_at=utcnow() + ablauf,
+                                  max_uses=max_uses, uses=uses))
+        s.commit()
+
+
+def token_zeile(klartext):
+    with main.Session(main.engine) as s:
+        return s.exec(main.select(models.InstallToken).where(
+            models.InstallToken.token_hash == main.hash_token(klartext))).first()
+
+
+def abruf(klartext):
+    with main.Session(main.engine) as s:
+        return main.consume_install_token(klartext, s, None)
+
+
+token_anlegen("gleichzeitig-01", max_uses=3)
+ergebnisse = []
+start = threading.Barrier(20)
+
+
+def laeufer():
+    start.wait()
+    ergebnisse.append(abruf("gleichzeitig-01"))
+
+
+faeden = [threading.Thread(target=laeufer) for _ in range(20)]
+for f in faeden:
+    f.start()
+for f in faeden:
+    f.join()
+check("20 gleichzeitige Abrufe, max_uses=3: genau drei gelingen",
+      ergebnisse.count(True) == 3, ergebnisse.count(True))
+zeile = token_zeile("gleichzeitig-01")
+check("Zaehler steht nie ueber max_uses", zeile is None or zeile.uses <= 3,
+      None if zeile is None else zeile.uses)
+
+token_anlegen("einzeln-01", max_uses=2)
+check("gueltiger Abruf gelingt", abruf("einzeln-01") is True)
+zeile = token_zeile("einzeln-01")
+check("Abruf zaehlt hoch und vermerkt die Zeit",
+      zeile is not None and zeile.uses == 1 and zeile.last_used_at is not None)
+
+token_anlegen("abgelaufen-01", ablauf=timedelta(hours=-1))
+check("abgelaufenes Token wird abgelehnt", abruf("abgelaufen-01") is False)
+check("und geloescht", token_zeile("abgelaufen-01") is None)
+
+token_anlegen("verbraucht-01", max_uses=1, uses=1)
+check("aufgebrauchtes Token wird abgelehnt und geloescht",
+      abruf("verbraucht-01") is False and token_zeile("verbraucht-01") is None)
+check("unbekanntes Token: False", abruf("gibt-es-nicht") is False)
+check("leeres Token: False", abruf("") is False)
 
 print()
 print("Alles gruen." if not fails else f"{fails} Fehler.")
