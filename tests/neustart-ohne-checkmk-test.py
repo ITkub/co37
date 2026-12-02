@@ -143,6 +143,28 @@ with TestClient(main.app) as klient:
           (code, res))
     host_setzen(hid, area_id=None, checkmk_hosts=[])
 
+    print("--- Nachschlag nach einem Bereichslauf ---")
+    # Nachschlaege tragen 'scheduled', aber nie source_area_id - sie
+    # entstehen auch nach einem Bereichslauf. Hat der Bereich ein Ziel,
+    # darf der Nachschlag nicht still ohne Downtime neu starten.
+    with main.Session(main.engine) as s:
+        verknuepft = models.Area(name="Produktion", checkmk_hosts=["cluster-01"],
+                                 checkmk_downtime_all=False)
+        s.add(verknuepft)
+        s.commit()
+        vid = verknuepft.id
+    host_setzen(hid, area_id=vid, checkmk_hosts=[])
+    code, res, jid = freigabe({**GEPLANT, "followup": True})
+    check("Nachschlag, Bereich verknuepft, Host nicht: kein Neustart ohne Downtime",
+          code == 200 and not (res.get("approved") is True
+                               and res.get("downtime_set") is False), (code, res))
+    host_setzen(hid, area_id=aid)
+    code, res, jid = freigabe({**GEPLANT, "followup": True})
+    check("Nachschlag, Bereich ebenfalls ohne Verknuepfung: ohne Downtime freigegeben",
+          code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
+          (code, res))
+    host_setzen(hid, area_id=None)
+
     print("--- Gegenproben: unveraendert ---")
     code, res, jid = freigabe({"manual": True, "downtime_minutes": 30})
     check("Handauftrag ohne Verknuepfung wird weiter abgelehnt",

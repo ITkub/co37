@@ -3760,8 +3760,16 @@ async def agent_pre_reboot(
     # (ERLAUBTE_PARAMS), ein Aufrufer kommt hier nicht hinein.
     # Ist ein Ziel verknuepft, gilt weiter: scheitert die Downtime,
     # unterbleibt der Neustart.
-    if job.params.get("scheduled") and (cmk is None
-                                        or not has_downtime_target(dt_source)):
+    #
+    # Ein Nachschlag (followup) traegt kein source_area_id, auch wenn ein
+    # Bereichslauf die Kette eroeffnet hat. Hat der Bereich des Hosts ein
+    # Ziel, zaehlt das hier mit - sonst startete der Nachschlag still ohne
+    # Downtime neu, wo der Bereichslauf eine gesetzt hat.
+    ziel_da = has_downtime_target(dt_source)
+    if not ziel_da and job.params.get("followup") and host.area_id:
+        bereich = session.get(Area, host.area_id)
+        ziel_da = bool(bereich and has_downtime_target(bereich))
+    if job.params.get("scheduled") and (cmk is None or not ziel_da):
         grund = ("kein Checkmk angebunden" if cmk is None
                  else "keine Checkmk-Verknuepfung")
         job.log = (job.log or "") + f"\nNeustart ohne Downtime ({grund})"
