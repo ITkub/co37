@@ -296,6 +296,20 @@ async def lifespan(app: FastAPI):
         print(f"Agent-Ausrollen konnte nicht gestartet werden: {exc}", flush=True)
 
     try:
+        with Session(engine) as session:
+            umgestellt = klartext_verschluesseln(session)
+            session.commit()
+        if umgestellt:
+            print(f"{umgestellt} Geheimfeld(er) von Klartext auf "
+                  f"verschluesselt umgestellt", flush=True)
+        elif not is_configured():
+            print("CO37_SECRET_KEY fehlt - Geheimfelder nicht geprueft",
+                  flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Geheimfelder konnten nicht umgestellt werden: {exc}",
+              flush=True)
+
+    try:
         removed = joblog.prune()
         if removed:
             print(f"{removed} alte Auftragsprotokolle entfernt", flush=True)
@@ -1995,6 +2009,40 @@ def require_approved(host: Host) -> Host:
 # ======================================================================
 # Checkmk-Zugang
 # ======================================================================
+def klartext_verschluesseln(session: Session) -> int:
+    """
+    Stellt Klartext-Altbestaende in Geheimfeldern auf verschluesselt um.
+
+    decrypt() liest seit Release B keinen Klartext mehr. Damit ein Secret
+    aus der Zeit vor der Verschluesselung dabei nicht verloren geht, laeuft
+    das hier einmal beim Start: Checkmk-Secret und TOTP-Geheimnisse der
+    Konten. Ohne CO37_SECRET_KEY bleibt alles, wie es ist.
+
+    Je umgestelltem Wert ein Eintrag im Pruefprotokoll - mit Feld und
+    Konto, nie mit dem Wert. Kein commit; das macht der Aufrufer.
+    Gibt die Zahl der umgestellten Werte zurueck.
+    """
+    if not is_configured():
+        return 0
+    anzahl = 0
+    row = session.get(Setting, "cmk_secret")
+    if row and row.value and not row.value.startswith("enc:v1:"):
+        row.value = encrypt(row.value)
+        session.add(row)
+        audit(session, "system", "crypto.klartext_verschluesselt",
+              "Checkmk-Secret")
+        anzahl += 1
+    for user in session.exec(
+            select(User).where(User.totp_secret.is_not(None))).all():
+        if user.totp_secret and not user.totp_secret.startswith("enc:v1:"):
+            user.totp_secret = encrypt(user.totp_secret)
+            session.add(user)
+            audit(session, "system", "crypto.klartext_verschluesselt",
+                  f"TOTP-Geheimnis von {user.username}")
+            anzahl += 1
+    return anzahl
+
+
 def get_checkmk(session: Session) -> Optional[CheckmkClient]:
     url = _setting(session, "cmk_url")
     site = _setting(session, "cmk_site")

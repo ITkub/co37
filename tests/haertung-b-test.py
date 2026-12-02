@@ -194,6 +194,68 @@ bleibt.mkdir()
 r = postrm(bleibt, "remove")
 check("remove loescht nichts", r.returncode == 0 and (bleibt / "agent.conf").exists())
 
+
+# ------------------------------------------------- Klartext in Geheimfeldern
+print("--- Verschluesselte Felder: kein Klartext ---")
+import crypto  # noqa: E402
+
+check("decrypt liest keinen Klartext", crypto.decrypt("klartext") == "")
+check("decrypt liest Verschluesseltes", crypto.decrypt(crypto.encrypt("x")) == "x")
+
+ALT_CMK = "altgeheim-cmk"
+ALT_TOTP = "JBSWY3DPEHPK3PXP"
+with main.Session(main.engine) as s:
+    s.add(models.Setting(key="cmk_secret", value=ALT_CMK))
+    s.add(models.User(username="alt-mfa", password_hash="x", totp_secret=ALT_TOTP))
+    s.commit()
+
+
+def umstellen():
+    if not hasattr(main, "klartext_verschluesseln"):
+        return None
+    with main.Session(main.engine) as s:
+        n = main.klartext_verschluesseln(s)
+        s.commit()
+        return n
+
+
+def werte():
+    with main.Session(main.engine) as s:
+        cmk = s.get(models.Setting, "cmk_secret").value
+        totp = s.exec(main.select(models.User).where(
+            models.User.username == "alt-mfa")).first().totp_secret
+        eintraege = s.exec(main.select(models.AuditEntry).where(
+            models.AuditEntry.action == "crypto.klartext_verschluesselt")).all()
+        return cmk, totp, [(e.actor, e.detail or "") for e in eintraege]
+
+
+# Ohne Schluessel: nichts anfassen
+schluessel = os.environ.pop("CO37_SECRET_KEY")
+try:
+    n = umstellen()
+finally:
+    os.environ["CO37_SECRET_KEY"] = schluessel
+cmk, totp, eintraege = werte()
+check("ohne Schluessel: nichts umgestellt, Werte unveraendert",
+      n == 0 and cmk == ALT_CMK and totp == ALT_TOTP, n)
+
+n = umstellen()
+cmk, totp, eintraege = werte()
+check("mit Schluessel: zwei Werte umgestellt", n == 2, n)
+check("beide tragen jetzt das Praefix",
+      cmk.startswith("enc:v1:") and totp.startswith("enc:v1:"))
+check("und entschluesseln zu den alten Werten",
+      crypto.decrypt(cmk) == ALT_CMK and crypto.decrypt(totp) == ALT_TOTP)
+check("je Wert ein Eintrag im Pruefprotokoll", len(eintraege) == 2, eintraege)
+check("kein Eintrag enthaelt einen der Werte",
+      not any(ALT_CMK in d or ALT_TOTP in d for _, d in eintraege), eintraege)
+check("der Eintrag fuer TOTP nennt das Konto",
+      any("alt-mfa" in d for _, d in eintraege), eintraege)
+
+n = umstellen()
+_, _, eintraege2 = werte()
+check("zweiter Lauf: nichts mehr zu tun", n == 0 and len(eintraege2) == 2, n)
+
 print()
 print("Alles gruen." if not fails else f"{fails} Fehler.")
 sys.exit(1 if fails else 0)
