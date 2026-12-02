@@ -155,7 +155,22 @@ check("und geloescht", token_zeile("abgelaufen-01") is None)
 token_anlegen("verbraucht-01", max_uses=1, uses=1)
 check("aufgebrauchtes Token wird abgelehnt und geloescht",
       abruf("verbraucht-01") is False and token_zeile("verbraucht-01") is None)
-check("unbekanntes Token: False", abruf("gibt-es-nicht") is False)
+from sqlalchemy import event  # noqa: E402
+SCHREIBEN = []
+
+
+def mitschneiden(conn, cursor, statement, *a):
+    if statement.lstrip().upper().startswith(("UPDATE", "DELETE", "INSERT")):
+        SCHREIBEN.append(statement.split()[0])
+
+
+event.listen(main.engine, "before_cursor_execute", mitschneiden)
+try:
+    check("unbekanntes Token: False", abruf("gibt-es-nicht") is False)
+finally:
+    event.remove(main.engine, "before_cursor_execute", mitschneiden)
+# Die Route ist offen. Unsinn-Tokens duerfen keine Schreiblast erzeugen.
+check("unbekanntes Token schreibt nichts in die Datenbank", SCHREIBEN == [], SCHREIBEN)
 check("leeres Token: False", abruf("") is False)
 
 
@@ -255,6 +270,25 @@ check("der Eintrag fuer TOTP nennt das Konto",
 n = umstellen()
 _, _, eintraege2 = werte()
 check("zweiter Lauf: nichts mehr zu tun", n == 0 and len(eintraege2) == 2, n)
+
+
+# ------------------------------------------------ TOTP mit leerem Geheimnis
+print("--- TOTP: leeres Geheimnis passt nie ---")
+import totp  # noqa: E402
+# decrypt() liefert "" fuer Unlesbares. HMAC mit leerem Schluessel ergibt
+# einen vorhersagbaren Code - der darf nirgends als gueltig durchgehen.
+check("passt('', richtiger Code fuer '') ist None",
+      totp.passt("", totp.code("")) is None)
+check("passt(None, ...) ist None", totp.passt(None, "123456") is None)
+
+# ------------------------------------------- Start setzt die Bereinigungsuhr
+print("--- Start: Bereinigung zaehlt als erledigt ---")
+from starlette.testclient import TestClient  # noqa: E402
+joblog._letzte_bereinigung = None
+with TestClient(main.app):
+    pass
+check("nach dem Start gilt die Bereinigung als gerade gelaufen",
+      isinstance(joblog._letzte_bereinigung, float), joblog._letzte_bereinigung)
 
 print()
 print("Alles gruen." if not fails else f"{fails} Fehler.")

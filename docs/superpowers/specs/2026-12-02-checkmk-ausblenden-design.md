@@ -52,9 +52,13 @@ Bereich, Nachschlag, "Jetzt patchen" bei gesetzter Richtlinie:
 - Checkmk angebunden UND Ziel vorhanden: wie bisher. Schlaegt das Abrufen
   oder Setzen der Downtime fehl, wird nicht neu gestartet.
 - Richtlinie und Wartungsfenster greifen unveraendert vor dieser Stelle.
-- Ein Nachschlag (`followup`) traegt kein `source_area_id`. Hat der Bereich
-  des Hosts ein Ziel, zaehlt es als Ziel; der Nachschlag startet dann nicht
-  still ohne Downtime neu.
+- Ersatzquelle fuer die Downtime: beim Bereichslauf ohne Bereichsziel die
+  Verknuepfung des Hosts; beim Nachschlag (`followup`, ohne
+  `source_area_id`) die Verknuepfung des Bereichs des Hosts.
+- "Kein Checkmk angebunden" heisst: nicht eingerichtet (URL, Site,
+  Benutzer, Secret fehlen). Ist Checkmk eingerichtet, der Zugang aber
+  unlesbar (Schluessel gewechselt), wird abgelehnt statt ohne Downtime neu
+  gestartet. `checkmk_angebunden` in `/api/v1/me` folgt derselben Regel.
 - `manual` setzt nur das Backend (Weisse Liste `ERLAUBTE_PARAMS`), ein
   Aufrufer kann die Regel nicht selbst ausloesen.
 - Die Hinweise `plan.reboot_no_link_hint` (Reiter "Update planen") sagen

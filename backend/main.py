@@ -311,6 +311,9 @@ async def lifespan(app: FastAPI):
 
     try:
         removed = joblog.prune()
+        # Gerade bereinigt - das erste Schreiben danach muss es nicht
+        # gleich noch einmal tun.
+        joblog._letzte_bereinigung = time.monotonic()
         if removed:
             print(f"{removed} alte Auftragsprotokolle entfernt", flush=True)
     except Exception:  # noqa: BLE001
@@ -1918,6 +1921,14 @@ def consume_install_token(candidate: str, session: Session,
         return False
     h = hash_token(candidate)
     now = utcnow()
+
+    # Erst lesen, ob es das Token ueberhaupt gibt. Die Route ist offen -
+    # ohne diese Abfrage erzeugte jedes erfundene Token ein UPDATE samt
+    # commit, also Schreiblast auf die Datenbank. Fuer die Zaehlung selbst
+    # zaehlt dieser Blick nicht; die Bedingung steht im UPDATE.
+    if not session.exec(select(InstallToken.id)
+                        .where(InstallToken.token_hash == h)).first():
+        return False
 
     # Pruefen und Zaehlen in EINER Anweisung. Vorher wurde erst gelesen,
     # dann hochgezaehlt - gleichzeitige Abrufe sahen alle denselben alten
@@ -7225,7 +7236,8 @@ def totp_off(payload: TotpOffIn, request: Request,
         session.commit()
         raise HTTPException(403, "Passwort falsch.")
     geheim = decrypt(user.totp_secret) if user.totp_secret else None
-    if geheim is None or totp.passt(geheim, payload.code) is None:
+    # "" heisst unlesbar - genauso abweisen wie gar keins.
+    if not geheim or totp.passt(geheim, payload.code) is None:
         audit(session, user.username, "totp.disable-failed",
               "Code falsch", request)
         session.commit()
