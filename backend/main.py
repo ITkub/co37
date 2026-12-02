@@ -5519,6 +5519,23 @@ async def set_checkmk_config(
             "wird nicht im Klartext gespeichert.",
         )
 
+    # Leere URL heisst: Checkmk trennen. Es gibt keinen eigenen Knopf
+    # dafuer - wer die Adresse leert und speichert, will keins mehr.
+    # Keine Verbindungspruefung, Site/Benutzer/Secret der Anfrage werden
+    # nicht beachtet. Die Verknuepfungen an Hosts und Bereichen bleiben
+    # stehen; sie sind ohne Anbindung nur unsichtbar und nach erneutem
+    # Verbinden wieder da.
+    if not payload.url.strip():
+        for key in ("cmk_url", "cmk_site", "cmk_user", "cmk_secret",
+                    "cmk_verify_ssl"):
+            row = session.get(Setting, key)
+            if row:
+                session.delete(row)
+        audit(session, who.name, "checkmk.getrennt",
+              "Checkmk-Anbindung entfernt", request)
+        session.commit()
+        return {"configured": False}
+
     secret = payload.secret
     if not secret:
         # F-25: das gespeicherte Secret wird NUR gegen die gespeicherte
@@ -6532,6 +6549,11 @@ def whoami(who: Principal = Depends(require_login),
         # es nur darum, niemandem einen Knopf hinzustellen, der dann 403
         # liefert.
         "may_reboot": who.may_reboot,
+        # Ob ein Checkmk angebunden ist (URL, Site, Benutzer, Secret
+        # hinterlegt) - fuer jede Rolle, weil auch ein Benutzer mit
+        # Neustart-Recht den Downtime-Haken sieht. Nur fuer die Anzeige;
+        # /checkmk/status bleibt den Administratoren vorbehalten.
+        "checkmk_angebunden": get_checkmk(session) is not None,
         "must_change_password": bool(
             who.user.must_change_password if who.user else False),
         # Damit die Oberflaeche im Reiter Konto den richtigen Block zeigt:
