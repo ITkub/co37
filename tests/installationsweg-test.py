@@ -1430,6 +1430,44 @@ check("... und der Zustand bleibt sichtbar", (roll() or {}).get("zustand") == "f
       roll())
 _uhr["versatz"] = timedelta(0)
 
+# N7: abgebrochener Pilot zaehlt wie ein gescheiterter
+p5, _ = host_neu()
+q5, _ = host_neu()
+code, _ = sammel([p5, q5])
+auftrag_beenden(p5, "cancelled")
+herzschlag(p5)
+_uhr["versatz"] = timedelta(minutes=30)
+herzschlag(q5)
+check("abgebrochener Pilot: Staffelung endet als gescheitert",
+      (roll() or {}).get("zustand") == "failed" and not jobs_von(q5), roll())
+_uhr["versatz"] = timedelta(0)
+
+# N7: ein Host, der nie wieder kommt, haelt die Staffelung nicht ewig offen
+p6, _ = host_neu()
+q6, _ = host_neu(online=False)
+code, _ = sammel([p6, q6])
+auftrag_beenden(p6)
+herzschlag(p6, SOLL_STAND)
+_uhr["versatz"] = timedelta(minutes=16)
+herzschlag(p6, SOLL_STAND)
+check("Pilot bestaetigt: Rest offen mit dem Host, der offline ist",
+      (roll() or {}).get("zustand") == "rest" and q6 in (roll() or {}).get("offen", []),
+      roll())
+_uhr["versatz"] = timedelta(hours=23)
+herzschlag(p6, SOLL_STAND)
+check("nach 23 Stunden noch offen", (roll() or {}).get("zustand") == "rest", roll())
+_uhr["versatz"] = timedelta(hours=25)
+herzschlag(p6, SOLL_STAND)
+check("nach 24 Stunden faellt er heraus, die Staffelung ist fertig",
+      (roll() or {}).get("zustand") == "done"
+      and q6 in (roll() or {}).get("ausgelassen", []), roll())
+with _Session(main.engine) as s:
+    _aus = s.exec(main.select(main.AuditEntry).where(
+        main.AuditEntry.action == "install.rollout_ausgelassen")).all()
+check("... und das Pruefprotokoll nennt die ausgelassenen Hosts",
+      any(str(q6) in (e.detail or "") for e in _aus), [e.detail for e in _aus])
+_uhr["versatz"] = timedelta(0)
+
 # Pilot aus den Einstellungen
 p4, _ = host_neu()
 q4, _ = host_neu()

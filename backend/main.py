@@ -5125,6 +5125,11 @@ def install_rollout(payload: InstallRollout, request: Request,
     return {"pilot": pilot.hostname, "offen": len(offen)}
 
 
+# Wie lange der Rest einer Staffelung auf Hosts wartet, die nicht
+# erreichbar sind oder abgewiesen werden (N7, Mike 2026-12-02: 24 Stunden).
+INSTALL_REST_FRIST = 24 * 3600
+
+
 def _install_roll_weiter(session: Session, host) -> None:
     """
     Fuehrt die Staffelung des Installationswegs fort - je Heartbeat fuer
@@ -5151,7 +5156,10 @@ def _install_roll_weiter(session: Session, host) -> None:
         letzter = session.exec(select(Job).where(
             Job.host_id == host.id, Job.job_type == JobType.install,
             Job.created_at >= begin).order_by(Job.created_at.desc())).first()
-        if letzter is not None and letzter.state == JobState.failed:
+        # Abgebrochen (z. B. verfallen) zaehlt wie gescheitert (N7) - sonst
+        # blieb die Staffelung fuer immer im Zustand "pilot".
+        if letzter is not None and letzter.state in (JobState.failed,
+                                                     JobState.cancelled):
             stand["zustand"] = "failed"
             _install_roll_schreiben(session, stand)
             return
@@ -5169,12 +5177,37 @@ def _install_roll_weiter(session: Session, host) -> None:
             if (jetzt - erstmals).total_seconds() / 60 >= PILOT_BESTAETIGUNG_MINUTEN:
                 stand["zustand"] = "rest" if stand.get("offen") else "done"
                 stand["pilot_seit"] = ""
+                stand["rest_seit"] = jetzt.isoformat()
                 _install_roll_schreiben(session, stand)
             return
         if stand.get("pilot_seit"):
             stand["pilot_seit"] = ""
             _install_roll_schreiben(session, stand)
         return
+
+    # Ein Host, der 24 Stunden nach dem Beginn des Rests noch offen ist
+    # (offline, immer wieder abgewiesen), faellt heraus (N7). Geprueft bei
+    # jedem Heartbeat irgendeines Hosts - ein Host, der nie wiederkommt,
+    # meldet sich ja gerade nicht selbst.
+    if zustand == "rest":
+        try:
+            rest_seit = ensure_utc(datetime.fromisoformat(stand.get("rest_seit", "")))
+        except ValueError:
+            stand["rest_seit"] = jetzt.isoformat()
+            _install_roll_schreiben(session, stand)
+            rest_seit = jetzt
+        if (jetzt - rest_seit).total_seconds() >= INSTALL_REST_FRIST and stand.get("offen"):
+            stand["ausgelassen"] = sorted(set(stand.get("ausgelassen") or [])
+                                          | set(stand["offen"]))
+            stand["offen"] = []
+            stand["zustand"] = "done"
+            _install_roll_schreiben(session, stand)
+            # Sichtbar machen, wer ohne Installation geblieben ist.
+            audit(session, "system", "install.rollout_ausgelassen",
+                  "Hosts " + ", ".join(str(i) for i in stand["ausgelassen"])
+                  + " nach 24 Stunden ohne Installation aus der Staffelung "
+                  "genommen")
+            return
 
     if zustand == "rest" and host.id in (stand.get("offen") or []):
         grund = install_ablehnung(host, _install_system(), session)
