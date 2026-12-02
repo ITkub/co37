@@ -35,12 +35,13 @@ URL in den Einstellungen leeren und speichern.
   Stellen erscheinen/verschwinden ohne Neuladen. Meldung nach dem Trennen
   "Checkmk getrennt", nicht "verbunden".
 
-### Automatischer Neustart nach geplantem Patch (Nachtrag)
+### Neustart nach Richtlinie ohne Checkmk-Ziel (Nachtrag)
 
-Bisher lehnt `agent_pre_reboot` den Neustart eines Patch-Auftrags aus dem
-Zeitplan (`params.scheduled`, Host- und Bereichszeitplan) ab, wenn kein
-Downtime-Ziel besteht - ohne Checkmk startet also nie ein Host nach einem
-geplanten Patch neu. Neu, nur fuer Auftraege mit `params.scheduled`:
+Bisher lehnt `agent_pre_reboot` den Neustart eines Patch-Auftrags ab, wenn
+kein Downtime-Ziel besteht - ohne Checkmk startet also nie ein Host nach
+einem Patch neu. Neu fuer jeden Neustart, der nicht von Hand ausgeloest
+wurde (`manual` nicht gesetzt): Patch aus dem Zeitplan von Host oder
+Bereich, Nachschlag, "Jetzt patchen" bei gesetzter Richtlinie:
 
 - Kein Checkmk angebunden (`get_checkmk() is None`) -> Freigabe ohne
   Downtime, Protokoll "Neustart ohne Downtime (kein Checkmk angebunden)".
@@ -51,7 +52,10 @@ geplanten Patch neu. Neu, nur fuer Auftraege mit `params.scheduled`:
 - Checkmk angebunden UND Ziel vorhanden: wie bisher. Schlaegt das Abrufen
   oder Setzen der Downtime fehl, wird nicht neu gestartet.
 - Richtlinie und Wartungsfenster greifen unveraendert vor dieser Stelle.
-- `scheduled` setzt nur das Backend (Weisse Liste `ERLAUBTE_PARAMS`), ein
+- Ein Nachschlag (`followup`) traegt kein `source_area_id`. Hat der Bereich
+  des Hosts ein Ziel, zaehlt es als Ziel; der Nachschlag startet dann nicht
+  still ohne Downtime neu.
+- `manual` setzt nur das Backend (Weisse Liste `ERLAUBTE_PARAMS`), ein
   Aufrufer kann die Regel nicht selbst ausloesen.
 - Die Hinweise `plan.reboot_no_link_hint` (Reiter "Update planen") sagen
   bisher "der Neustart unterbleibt". Ohne Checkmk entfaellt der Hinweis,
@@ -61,22 +65,25 @@ geplanten Patch neu. Neu, nur fuer Auftraege mit `params.scheduled`:
 ## Nicht-Ziele
 
 - Kein eigener Trennen-Knopf.
-- Keine Aenderung an der Freigabe fuer Neustarts von Hand.
+- Keine Aenderung an der Freigabe fuer Neustarts von Hand (`manual`).
 - Der Reiter Checkmk in den Einstellungen bleibt immer sichtbar.
 
 ## Anti-Ziele
 
-- Ein Neustart, der beim Planen mit Downtime gedacht war, darf nach dem
-  Trennen nicht still ohne Downtime laufen.
+- Ein Neustart von Hand, der beim Planen mit Downtime gedacht war, darf nach
+  dem Trennen nicht still ohne Downtime laufen. (Neustarts nach Richtlinie
+  laufen ohne Checkmk dagegen bewusst ohne Downtime, siehe Nachtrag.)
 - Kein Benutzer mit Neustart-Recht darf einen Haken sehen, der beim
   Absenden abgelehnt wird.
 
 ## Ansaetze
 
 - **A (gewaehlt):** Feld in `/api/v1/me`, Ausblenden in der Oberflaeche,
-  Dialoge schicken `skip_downtime`. Backend-Freigabe unveraendert.
-- B: Backend wertet "kein Checkmk" selbst als "ohne Downtime". Verworfen:
-  verschiebt eine Sicherheitsregel, nicht verlangt.
+  Dialoge schicken `skip_downtime`. Freigabe fuer Neustarts von Hand
+  unveraendert.
+- B: Backend wertet "kein Checkmk" fuer ALLE Neustarts selbst als "ohne
+  Downtime". Fuer Neustarts von Hand verworfen (der Dialog entscheidet);
+  fuer Neustarts nach Richtlinie per Nachtrag uebernommen.
 - C: Vorhandenen `CMK_STATUS` nutzen. Verworfen: nur fuer Admins geladen.
 
 ## Entscheidungen beim Entwurf

@@ -2544,10 +2544,26 @@ global.setTimeout = origSetTimeout;
         check("Update planen, Host nicht verknuepft: Hinweis auf Neustart ohne Downtime",
               el("upRebootHint").innerHTML.indexOf(api.t("plan.reboot_no_link_hint")) >= 0,
               el("upRebootHint").innerHTML);
+        // Wartungsfenster-Hinweis: der Umbruch davor kommt aus dem Code,
+        // nur wenn etwas davor steht - nicht aus der Uebersetzung.
+        const mitFenster = { ...verknuepft, maintenance_window: "SAT 02:00-05:00" };
+        api.setHosts([mitFenster]);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: false });
+        api.editHost(mitFenster.id);
+        check("Fensterhinweis allein: kein fuehrender Umbruch",
+              !/^<br>/.test(el("upRebootHint").innerHTML)
+              && el("upRebootHint").innerHTML.indexOf("SAT 02:00-05:00") >= 0,
+              el("upRebootHint").innerHTML);
+        api.setMe({ username: "admin", is_admin: true, checkmk_angebunden: true });
+        api.editHost(mitFenster.id);
+        check("Downtime- und Fensterhinweis durch einen Umbruch getrennt",
+              /<br>/.test(el("upRebootHint").innerHTML), el("upRebootHint").innerHTML);
       } else check("editHost ist exportiert", false);
 
       for (const sprache of ["de", "en"]) {
         api.setzeSprache(sprache);
+        check(`plan.reboot_window_hint (${sprache}) beginnt nicht mit einem Umbruch`,
+              !/^<br>/.test(api.t("plan.reboot_window_hint", { fenster: "x" })));
         const text = api.t("plan.reboot_no_link_hint");
         check(`plan.reboot_no_link_hint (${sprache}) sagt nicht mehr, dass der Neustart unterbleibt`,
               !/unterbleibt|does not happen/.test(text), text);

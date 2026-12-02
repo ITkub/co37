@@ -140,6 +140,17 @@ Ab Checkmk 2.4 existiert **kein** Benutzer `automation` mehr von Haus aus.
 sofort geprüft; das Secret wird nur bei Erfolg gespeichert, verschlüsselt, und
 ist danach nicht mehr abrufbar.
 
+### 2.4 Ohne Checkmk oder Checkmk trennen
+
+Solange kein Checkmk angebunden ist, blendet die Oberfläche alles aus, was nur
+mit Checkmk Sinn hat: die Reiter *Checkmk* und *Downtime* im Host-Dialog, den
+Downtime-Haken beim Neustart, die Checkmk-Spalte der Hostliste und die
+Verknüpfung im Bereich. Der Reiter *Checkmk* in den Einstellungen bleibt.
+
+Getrennt wird Checkmk, indem man unter *Einstellungen → Checkmk* die URL leert
+und speichert. Die Verknüpfungen an Hosts und Bereichen bleiben erhalten und
+sind nach erneutem Verbinden wieder da.
+
 ---
 
 # Teil 3 — Agent ausrollen
@@ -386,10 +397,12 @@ Leeres Feld bedeutet jederzeit.
 Scheitert Schritt 4, **unterbleibt der Neustart**. Der Host bleibt als
 neustartbedürftig markiert und sichtbar.
 
-Ausnahme für den Patch-Lauf aus dem Zeitplan (Host oder Bereich): Ist kein
-Checkmk angebunden oder der Host bzw. Bereich mit keinem Checkmk-Host
-verknüpft, wird **ohne Downtime** neu gestartet, das Auftragsprotokoll nennt
-den Grund. Ist eine Verknüpfung da, gilt das oben Gesagte.
+Ausnahme für den Neustart nach Richtlinie (Patch aus dem Zeitplan von Host
+oder Bereich, Nachschlag, *Jetzt patchen*): Ist kein Checkmk angebunden oder
+der Host bzw. Bereich mit keinem Checkmk-Host verknüpft, wird **ohne
+Downtime** neu gestartet, das Auftragsprotokoll nennt den Grund. Ist eine
+Verknüpfung da, gilt das oben Gesagte. Ein Nachschlag nach einem Bereichslauf
+zählt die Verknüpfung des Bereichs mit.
 
 Der **Neustart-Knopf** in der Übersicht nutzt dieselbe Kette, umgeht aber
 Richtlinie und Wartungsfenster — nicht die Downtime. Ist kein Checkmk-Host
@@ -417,12 +430,6 @@ verglichen. Solange noch ein Patch-Auftrag offen ist, wird kein zweiter angelegt
 
 Ohne Checkmk-Anbindung oder ohne Verknüpfung startet der Host nach dem Patch
 ohne Downtime neu (siehe *Wie der Neustart abläuft*).
-
-**Ohne Checkmk** blendet die Oberfläche alles aus, was nur mit Checkmk Sinn
-hat: Reiter *Checkmk* und *Downtime* im Host-Dialog, den Downtime-Haken beim
-Neustart, die Checkmk-Spalte der Hostliste und die Verknüpfung im Bereich.
-Getrennt wird Checkmk, indem man unter *Einstellungen → Checkmk* die URL leert
-und speichert; die Verknüpfungen an Hosts und Bereichen bleiben dabei erhalten.
 
 ---
 

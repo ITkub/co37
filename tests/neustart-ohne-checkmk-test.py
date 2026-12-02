@@ -165,6 +165,26 @@ with TestClient(main.app) as klient:
           (code, res))
     host_setzen(hid, area_id=None)
 
+    print("--- 'Jetzt patchen' mit Neustart per Richtlinie ---")
+    # Kein scheduled, kein manual: der Host startet nach seiner Richtlinie
+    # (auto_reboot) neu. Gleiche Regel wie beim geplanten Patch.
+    JETZT = {"downtime_minutes": 30}
+    checkmk_anbinden(False)
+    code, res, jid = freigabe(JETZT)
+    check("Jetzt patchen ohne Checkmk: freigegeben ohne Downtime",
+          code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
+          (code, res))
+    checkmk_anbinden(True)
+    code, res, jid = freigabe(JETZT)
+    check("Jetzt patchen, Host nicht verknuepft: freigegeben ohne Downtime",
+          code == 200 and res.get("approved") is True and res.get("downtime_set") is False,
+          (code, res))
+    host_setzen(hid, auto_reboot=False)
+    code, res, jid = freigabe(JETZT)
+    check("Jetzt patchen ohne Richtlinie: weiter kein Neustart",
+          code == 200 and res.get("approved") is False, (code, res))
+    host_setzen(hid, auto_reboot=True)
+
     print("--- Gegenproben: unveraendert ---")
     code, res, jid = freigabe({"manual": True, "downtime_minutes": 30})
     check("Handauftrag ohne Verknuepfung wird weiter abgelehnt",

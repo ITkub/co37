@@ -3752,12 +3752,14 @@ async def agent_pre_reboot(
     minutes = int(job.params.get("downtime_minutes", host.downtime_minutes))
     cmk = get_checkmk(session)
 
-    # Patch-Lauf aus dem Zeitplan (Host oder Bereich): gibt es kein
-    # Checkmk oder kein Ziel fuer die Downtime, wird ohne Downtime neu
-    # gestartet. Sonst startete ein Host ohne Checkmk nach einem
-    # geplanten Patch nie neu - und Hosts einer Testumgebung stehen oft
-    # gar nicht in Checkmk. 'scheduled' setzt nur das Backend
-    # (ERLAUBTE_PARAMS), ein Aufrufer kommt hier nicht hinein.
+    # Neustart nach Richtlinie (Patch aus dem Zeitplan von Host oder
+    # Bereich, Nachschlag, "Jetzt patchen"): gibt es kein Checkmk oder kein
+    # Ziel fuer die Downtime, wird ohne Downtime neu gestartet. Sonst
+    # startete ein Host ohne Checkmk nach einem Patch nie neu - und Hosts
+    # einer Testumgebung stehen oft gar nicht in Checkmk. Neustarts von
+    # Hand ('manual') bleiben aussen vor: dort entscheidet der Haken im
+    # Dialog. 'manual' setzt nur das Backend (ERLAUBTE_PARAMS), ein
+    # Aufrufer kommt hier also nicht hinein.
     # Ist ein Ziel verknuepft, gilt weiter: scheitert die Downtime,
     # unterbleibt der Neustart.
     #
@@ -3769,14 +3771,14 @@ async def agent_pre_reboot(
     if not ziel_da and job.params.get("followup") and host.area_id:
         bereich = session.get(Area, host.area_id)
         ziel_da = bool(bereich and has_downtime_target(bereich))
-    if job.params.get("scheduled") and (cmk is None or not ziel_da):
+    if not manual and (cmk is None or not ziel_da):
         grund = ("kein Checkmk angebunden" if cmk is None
                  else "keine Checkmk-Verknuepfung")
         job.log = (job.log or "") + f"\nNeustart ohne Downtime ({grund})"
         session.add(job)
         session.commit()
         return {"approved": True, "downtime_set": False,
-                "reason": f"Geplanter Patch: {grund}"}
+                "reason": f"Neustart nach Richtlinie: {grund}"}
 
     if not has_downtime_target(dt_source):
         if not job.params.get("allow_without_downtime", False):

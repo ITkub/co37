@@ -1758,12 +1758,12 @@ function editHost(id){
       : `<span style="color:var(--led-pending)">${t("plan.reboot_no_link_hint")}</span>`;
   // Das Wartungsfenster aus dem Reiter Allgemein greift auch hier. Ohne
   // diesen Hinweis wundert man sich, warum der Neustart trotz Haken
-  // ausbleibt. Steht davor nichts, entfaellt sein Zeilenumbruch.
+  // ausbleibt. Der Umbruch dazwischen nur, wenn davor etwas steht.
   const fensterHinweis = h.maintenance_window
     ? t("plan.reboot_window_hint", { fenster: esc(h.maintenance_window) })
     : "";
-  document.getElementById("upRebootHint").innerHTML = dtHinweis
-    + (dtHinweis ? fensterHinweis : fensterHinweis.replace(/^<br>/, ""));
+  document.getElementById("upRebootHint").innerHTML =
+    [dtHinweis, fensterHinweis].filter(Boolean).join("<br>");
   renderDays();
 
   renderPicker();
